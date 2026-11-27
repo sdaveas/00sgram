@@ -350,8 +350,11 @@ def create_app(config: Config | None = None) -> FastAPI:
         }
 
     def _res(pk: str, r) -> dict:
+        # `?size=t` falls back to the video file when there is no poster, so the
+        # grid cannot tell a still from a film by its URL alone: this says which.
         return {"idx": r["idx"], "type": r["type"], "w": r["w"], "h": r["h"],
                 "duration": r["duration"],
+                "poster": bool(r["poster_url"]),
                 "thumb": f"/api/media/post/{pk}/{r['idx']}?size=t",
                 "full": f"/api/media/post/{pk}/{r['idx']}?size=f"}
 

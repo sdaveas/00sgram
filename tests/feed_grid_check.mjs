@@ -49,23 +49,27 @@ browseView.init({
 });
 
 // A film post: the grid must show its still, never a player, so the fixture
-// makes every post a film. That is the case where a missing rule would show.
-const post = i => ({
+// makes every post a film — with the poster a real feed gives it. That is the
+// case where a missing rule would show.
+const post = (i, over = {}) => ({
   pk: `p${i}`, account: { pk: "a1", username: `maria${i}`, pic: "" },
   kind: "photo", taken_at: 1_700_000_000 - i, caption: "", seen: false,
   liked: false,
-  resources: [{ idx: 0, type: "video", thumb: `/t${i}`, full: `/v${i}` }],
+  resources: [{ idx: 0, type: "video", thumb: `/t${i}`, full: `/v${i}`, poster: true }],
+  ...over,
 });
 
 const feed = n => ({
   items: Array.from({ length: n }, (_, i) => post(i)),
   next_cursor: null, tail_cursor: "1_1",
 });
+const feedOf = items => ({ items, next_cursor: null, tail_cursor: "1_1" });
 
-const mount = async (n, extra = {}) => {
+// `list` is a fixture with its own mix of resources; `n` is the plain one.
+const mount = async (n, extra = {}, list = null) => {
   // Each mount is a fresh page load: nothing is seen yet.
   state.feed.seenLocal = new Set();
-  api = { "/api/feed": () => feed(n), ...extra };
+  api = { "/api/feed": () => list || feed(n), ...extra };
   const app = new El("app");
   const stop = await browseView.browse(app);
   // The story tray answers after the first paint, by design.
@@ -128,6 +132,97 @@ ok(d.stage.querySelectorAll("video").length > 0,
   "while the deck it covers still holds the films it was showing");
 d.stop();
 
+// ------------------------------------------------- the still, not the film
+// `?size=t` is the poster when there is one and the video file when there is
+// not, so a cell that renders its `thumb` regardless downloads the film.
+const mixed = await mount(6, {}, feedOf([
+  post(0, { resources: [{ idx: 0, type: "image", thumb: "/t0", full: "/f0" }] }),
+  post(1),
+  post(2, { resources: [{ idx: 0, type: "video", thumb: "/t2", full: "/v2",
+                          poster: false }] }),
+  post(3, { resources: [{ idx: 0, type: "image", full: "/f3" }] }),
+  post(4, { resources: [{ idx: 0, type: "video", thumb: "/t4", full: "/v4",
+                          poster: true },
+                        { idx: 1, type: "image", thumb: "/t4b", full: "/f4b" }] }),
+  post(5),
+]));
+mixed.zoom().fire("click");
+const mg = mixed.grid();
+const mpage = k => mg.children[k];
+const mcell = k => mpage(0).querySelectorAll(".bslot")[k].querySelector(".bslot-pic");
+const mtile = k => mpage(0).querySelectorAll(".bslot")[k];
+ok(mcell(0).querySelector("img")?.getAttribute("src") === "/t0"
+  && !mcell(0).querySelector(".bfail"),
+  "a photo's tile is its own thumb");
+ok(mcell(1).querySelector("img")?.getAttribute("src") === "/t1"
+  && !mcell(1).querySelector(".bfail"),
+  "a film with a poster shows the poster, as a picture");
+ok(mcell(2).querySelector("img") === null,
+  "a film with no poster draws no <img>: its thumb is the video file");
+ok(mcell(2).querySelector(".bfail")?.textContent === STR.imgFailed,
+  "and it says so in the deck's own sentence");
+ok(mcell(3).querySelector("img")?.getAttribute("src") === "/f3",
+  "a photo with no thumb still shows its full picture");
+ok(mtile(0).getAttribute("aria-label") === "maria0 — φωτό",
+  "one picture: the name and what it is");
+ok(mpage(1).querySelectorAll(".bslot")[0].getAttribute("aria-label")
+  === `maria4 — ${STR.photoN(1, 2, STR.unitVideo)}`,
+  "an album: the name, the kind and where the first picture sits");
+// A 404 on one picture is one cell's sentence, not a dead tile.
+const broken = mcell(1).querySelector("img");
+broken.fire("error");
+ok(mcell(1).querySelector("img") === null
+  && mcell(1).querySelector(".bfail")?.textContent === STR.imgFailed,
+  "a picture that 404s becomes the sentence, through the page's one listener");
+// A tile swipe is that tile's; a page settle must not reset it.
+const album = mpage(1).querySelectorAll(".bslot")[0];
+const strip = album.querySelector(".bslot-pics");
+strip.scrollLeft = 400;
+dom.fire(strip, "scroll");
+dom.settle(strip);
+ok(album.querySelector(".bslot-pics") === strip && strip.scrollLeft === 400,
+  "a drag on a tile's album is not a page event");
+mg.scrollTop = mg.clientHeight;
+dom.settle(mg);
+ok(mpage(1).querySelectorAll(".bslot")[0] === album
+  && mpage(1).querySelector(".bslot-pics")?.scrollLeft === 400,
+  "and a page settle keeps the tile and its album where they were");
+mixed.stop();
+
+// --------------------------------------------------- a tap opens that post at 1×
+// The deck's card list holds story cards too, so a tile's pk is looked up in
+// `S.items`, never in the posts projection. This deck opens on a ring, which is
+// what puts the two index spaces one apart.
+const ring = {
+  account: { pk: "a9", username: "rings", pic: "" },
+  when: 1_700_000_000, count: 1, pending: false,
+  resources: [{ idx: 0, type: "image", thumb: "/st", full: "/sf" }],
+};
+const tap = await mount(0, {
+  "/api/browse/stories": () => ({ items: [ring] }),
+  "/api/older": () => ({
+    items: Array.from({ length: 12 }, (_, i) => post(300 + i)), next_cursor: null,
+  }),
+});
+// No unseen posts, so the first paint is the ring alone; the older batch lands
+// behind it, and that is the deck where index-in-S.items ≠ index-in-posts.
+tap.stage.querySelector('[data-act="older"]')?.fire("click");
+for (let i = 0; i < 4; i++) await new Promise(r => setTimeout(r, 0));
+tap.zoom().fire("click");
+const third = tap.grid().children[0].querySelectorAll(".bslot")[2];
+ok(third.getAttribute("data-pk") === "p302",
+  "the page's third tile is the third post");
+third.querySelector("img.bmedia").fire("click");
+ok(tap.grid() === null, "a tap on a tile closes the grid");
+ok(tap.stage.scrollTop === 3 * 800,
+  "and lands on that post by its place in the deck — one story sits above it");
+tap.zoom().fire("click");
+const fourth = tap.grid().children[0].querySelectorAll(".bslot")[0];
+fourth.querySelector(".bslot-who span").fire("keydown", { key: "Enter" });
+ok(tap.grid() === null && tap.stage.scrollTop === 1 * 800,
+  "Enter on a tile is the same request as the tap");
+tap.stop();
+
 // ------------------------------------------------------------------- the tail
 // The end block fills the rest of its page; a full page gives it a page of its
 // own. Either way there is no empty cell, at any size.
@@ -184,6 +279,8 @@ ok((cg.handlers.scroll || []).length === 0,
   "and leaves no scroll listener on the removed scroller");
 ok((cg.handlers.scrollend || []).length === 0,
   "nor a scrollend listener");
+ok((cg.handlers.click || []).length === 0 && (cg.handlers.keydown || []).length === 0,
+  "and the tile tap/key listeners go with it, so a re-open cannot stack them");
 ok(!c.stage.classList.contains("is-behind"),
   "and the deck is not left hidden behind it");
 

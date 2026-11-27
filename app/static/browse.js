@@ -1055,12 +1055,24 @@ export async function browse(el, at = null) {
     const face = it.account?.pic
       ? `<img class="bavatar" src="${esc(it.account.pic)}" alt="">` : "";
     const res = pics(it);
-    const cells = (res.length ? res : [null]).map(p => (p
-      ? `<div class="bslot-pic"><img class="bmedia" src="${esc(p.thumb || p.full)}"
-           alt="" loading="lazy" draggable="false"></div>`
-      : `<div class="bslot-pic"><p class="bfail">${esc(STR.imgFailed)}</p></div>`
-    )).join("");
+    const cells = (res.length ? res : [null]).map(p => {
+      // A film's `thumb` is the video file when it has no poster (`size=t`
+      // falls back to `src_url` server-side), so an <img> there would download
+      // the film itself to paint one cell. Only a real still gets a picture.
+      const still = p && (p.type === "video" ? (p.poster ? p.thumb : "")
+        : (p.thumb || p.full));
+      return still
+        ? `<div class="bslot-pic"><img class="bmedia" src="${esc(still)}"
+             alt="" loading="lazy" draggable="false"></div>`
+        : `<div class="bslot-pic"><p class="bfail">${esc(STR.imgFailed)}</p></div>`;
+    }).join("");
+    // Four posts by one account must not read the same: the name is the account,
+    // the rest is what this tile holds and where that picture sits in the album.
+    const kind = res[0]?.type === "video" ? STR.unitVideo : STR.unitPhoto;
+    const label = `${who} — ${res.length > 1
+      ? STR.photoN(1, res.length, kind) : kind}`;
     return `<div class="bslot" role="button" tabindex="0" data-pk="${esc(it.pk)}"
+      aria-label="${esc(label)}"
       ><div class="bslot-pics">${cells}</div>
       <p class="bslot-who">${face}<span>${esc(who)}</span></p></div>`;
   }
@@ -1160,6 +1172,20 @@ export async function browse(el, at = null) {
     b.setAttribute("title", act);
   }
 
+  // A tap on a tile, or Enter/Space on it, is one request: that post at 1×. Both
+  // are delegated to the scroller once per open, so a repaint cannot stack them.
+  function onGridTap(e) {
+    const slot = e.target.closest?.(".bslot[data-pk]");
+    if (slot) closeGrid(slot.dataset.pk);
+  }
+
+  function onGridTapKey(e) {
+    const slot = e.target.closest?.(".bslot[data-pk]");
+    if (!slot || (e.key !== "Enter" && e.key !== " ")) return;
+    e.preventDefault();
+    closeGrid(slot.dataset.pk);
+  }
+
   function openGrid() {
     if (G.open) return;
     clearTimeout(S.storyTimer);
@@ -1180,6 +1206,8 @@ export async function browse(el, at = null) {
     zoomLabel();
     G.root.addEventListener("scroll", onGridScroll, true);
     G.root.addEventListener("scrollend", gridSettle, true);
+    G.root.addEventListener("click", onGridTap);
+    G.root.addEventListener("keydown", onGridTapKey);
     G.root.focus();
   }
 
@@ -1193,6 +1221,8 @@ export async function browse(el, at = null) {
     clearTimeout(G.quiet);
     G.root.removeEventListener("scroll", onGridScroll, true);
     G.root.removeEventListener("scrollend", gridSettle, true);
+    G.root.removeEventListener("click", onGridTap);
+    G.root.removeEventListener("keydown", onGridTapKey);
     G.root.remove();
     G.root = null; G.pages = []; G.top = [];
     stage.classList.remove("is-behind");

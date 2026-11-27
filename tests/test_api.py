@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from app import store
 from app.config import Config
-from app.dtos import AccountDTO, PostDTO, StoryDTO, TrayEntry
+from app.dtos import AccountDTO, PostDTO, ResourceDTO, StoryDTO, TrayEntry
 from app.main import create_app
 
 NOW_ISH = 1_764_000_000
@@ -180,6 +180,28 @@ def test_a_post_without_links_reports_an_empty_list(client):
     s = open_session(client).json()
     item = client.get(f"/api/feed?session={s['session']}").json()["items"][0]
     assert item["links"] == []
+
+
+def test_resources_say_whether_their_thumb_is_a_real_still(client):
+    """A film without a poster serves the video file at `?size=t`, so the client
+    cannot tell a still from a download by the URL: the flag has to come here."""
+    conn = client.app.state.conn
+    store.upsert_accounts(conn, [AccountDTO(pk="a1", username="a1")])
+    run = store.start_run(conn, "manual")
+    store.upsert_post(conn, PostDTO(
+        pk="p1", account_pk="a1", media_type=8, taken_at=NOW_ISH,
+        resources=[
+            ResourceDTO(idx=0, type="image", src_url="mock://post/p1/0",
+                        poster_url="mock://post/p1/0?poster=1"),
+            ResourceDTO(idx=1, type="video", src_url="mock://video/p1/1",
+                        poster_url="mock://video/p1/1?poster=1"),
+            ResourceDTO(idx=2, type="video", src_url="mock://video/p1/2"),
+        ]), run)
+    store.finish_run(conn, run)
+    s = open_session(client).json()
+    item = client.get(f"/api/feed?session={s['session']}").json()["items"][0]
+    assert [(r["type"], r["poster"]) for r in item["resources"]] == [
+        ("image", True), ("video", True), ("video", False)]
 
 
 def test_story_segments_carry_their_stickers(client):
