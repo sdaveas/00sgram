@@ -514,5 +514,167 @@ ok(!c.stage.classList.contains("is-behind"),
   m.stop();
 }
 
+// ------------------------------------------------------------------ the dwell
+// P5, R9 and R10: a page counts as seen only if it stays on the glass for
+// `VIEW_MS` (1000 ms). Real timers, no clock stub: each check waits a little
+// past that, and the section is kept to ~8 s of wall clock.
+{
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const VISIT = 1050;                   // VIEW_MS plus room for the timer queue
+  const settleOn = (view, p) => {
+    const g = view.grid();
+    g.scrollTop = p * g.clientHeight;
+    dom.settle(g);
+    return g;
+  };
+  const pagePks = (g, p) => g.children[p].querySelectorAll(".bslot[data-pk]")
+    .map(s => s.getAttribute("data-pk")).join();
+  // The deck writes its place in `sessionStorage`; the fake DOM has none.
+  const store = {
+    m: new Map(),
+    getItem(k) { return this.m.has(k) ? this.m.get(k) : null; },
+    setItem(k, v) { this.m.set(k, String(v)); },
+    removeItem(k) { this.m.delete(k); },
+  };
+
+  // 1. A settled page marks exactly its four pks, once each. Page 2 is used
+  // because the mount's own `activate()` has already marked card 0.
+  {
+    const a = await mount(12);
+    a.zoom().fire("click");
+    settleOn(a, 2);                     // p8..p11, never on the deck's glass
+    seen.length = 0;                    // from here only the dwell can write
+    await wait(VISIT);
+    ok(seen.join() === "p8,p9,p10,p11",
+      "P5: a page that stays VIEW_MS marks its own four posts, in page order");
+    a.stop();
+  }
+
+  // 2. A flip at 300 ms marks nothing. Read after the abandoned page's deadline
+  // (1000 ms) but before the landed page's own dwell (300 + 1000).
+  {
+    const b = await mount(12);
+    b.zoom().fire("click");
+    dom.settle(b.grid());
+    seen.length = 0;
+    await wait(300);
+    dom.doc.fire("keydown", { key: "ArrowDown", preventDefault() {} });
+    const g = b.grid();
+    dom.settle(g);
+    ok(g.scrollTop === 800, "P5: the flip is one page down (a key pages by four)");
+    await wait(750);                    // t≈1050: the page left behind is due
+    ok(seen.length === 0, "P5: a page left after 300 ms marks nothing");
+    b.stop();
+  }
+
+  // 3. A drag marks nothing. A drag is a run of scroll events, and the page
+  // under it is back on page 2 when the dwell armed by the open comes due — so
+  // the only thing that can keep the four unmarked is the cancel itself.
+  {
+    const c = await mount(12);
+    c.zoom().fire("click");
+    const g = settleOn(c, 2);
+    seen.length = 0;
+    const at = 2 * g.clientHeight;
+    for (let i = 0; i < 12; i++) {
+      // out to page 3 and back twice, then a wobble on page 2 itself
+      g.scrollTop = i < 4 ? (i % 2 ? at : 3 * g.clientHeight) : at + (i % 2) * 40;
+      dom.fire(g, "scroll");
+      await wait(85);
+    }
+    ok(seen.length === 0,
+      "P5: a drag that scrolls and returns marks nothing, even a second long");
+    c.stop();
+  }
+
+  // 4. A tile's album scroll is not a page movement: it does not cancel. This
+  // also covers the dwell `openGrid` itself arms — there is no grid settle in
+  // this check, only the open.
+  {
+    const e = await mount(12);
+    await e.settleDeck(4);              // page 1's top-left is the deck's own mark
+    e.zoom().fire("click");             // opening on page 1 is the settle
+    const g = e.grid();
+    seen.length = 0;
+    const strip = g.children[1].querySelector(".bslot-pics");
+    strip.scrollLeft = 400;
+    dom.fire(strip, "scroll");
+    await wait(VISIT);
+    ok(seen.join() === "p5,p6,p7",
+      "P5: opening the grid arms the page's dwell, and a tile's album scroll does not cancel it");
+    e.stop();
+  }
+
+  // 5. Closing before VIEW_MS marks exactly the card that comes back — through
+  // the deck's own `activate()` — and not the page's four. The timer is cleared
+  // on the way out, and the `!G.open` guard makes a stray one a no-op anyway.
+  {
+    const f = await mount(12);
+    f.zoom().fire("click");
+    settleOn(f, 2);
+    seen.length = 0;
+    await wait(300);
+    f.zoom().fire("click");             // 1× at 300 ms
+    ok(seen.join() === "p8",
+      "P5: closing before VIEW_MS marks one post, the returned card, not four");
+    f.stop();
+  }
+
+  // 6. Posts already seen are skipped, one queue entry each — and 7. the dwell
+  // remembers a real pk for the page, never `"undefined"`.
+  globalThis.sessionStorage = store;
+  {
+    const p = await mount(12);
+    await p.settleDeck(8);              // the deck's own marks: p8 …
+    await p.settleDeck(9);              // … and p9
+    p.zoom().fire("click");
+    settleOn(p, 2);
+    store.removeItem("00sgram.at");     // only the dwell may write it now
+    seen.length = 0;
+    await wait(VISIT);
+    ok(seen.join() === "p10,p11",
+      "P5: the page's two already-seen posts are not queued again");
+    ok(store.getItem("00sgram.at") === "p8",
+      "P5: and the dwell remembers the page's first pk, seen or not");
+    p.stop();
+  }
+  {
+    const t = await mount(12);
+    t.zoom().fire("click");
+    const g = settleOn(t, 3);           // twelve posts: page 3 is the tail alone
+    ok(pagePks(g, 3) === "", "P5: page 3 holds no posts, only the tail");
+    store.removeItem("00sgram.at");
+    seen.length = 0;
+    await wait(VISIT);
+    ok(seen.length === 0 && store.getItem("00sgram.at") !== "undefined",
+      "P5: a tail-only page marks nothing and remembers no \"undefined\"");
+    t.stop();
+  }
+  delete globalThis.sessionStorage;
+
+  // 8. A batch that refills the page under the reader is not marked by the
+  // dwell that was armed before it: the repaint drops that timer, and the page
+  // now on the glass re-arms (its mark lands after this window).
+  {
+    const r = await mount(12, {
+      "/api/older": () => ({
+        items: Array.from({ length: 10 }, (_, i) => post(12 + i)), next_cursor: null,
+      }),
+    });
+    r.zoom().fire("click");
+    const g = settleOn(r, 3);           // the tail's page: four empty cells
+    seen.length = 0;
+    await wait(300);                    // the dwell armed here is due at 1000
+    g.querySelector('.bslot.is-tail [data-act="older"]').fire("click");
+    for (let i = 0; i < 4; i++) await new Promise(res => setTimeout(res, 0));
+    ok(pagePks(g, 3) === "p12,p13,p14,p15",
+      "P5: the batch refilled page 3 with posts that were never on the glass");
+    await wait(750);                    // t≈1050: the pre-batch deadline is past
+    ok(seen.length === 0,
+      "P5: and none of them is marked by the dwell the repaint replaced");
+    r.stop();
+  }
+}
+
 console.log(fail ? `\n${fail} FAILED` : "\nall ok");
 process.exit(fail ? 1 : 0);

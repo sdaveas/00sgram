@@ -246,7 +246,8 @@ export async function browse(el, at = null) {
   // projection is a function of `S.items` (below), so an older batch or a
   // dropped story card can never leave a stored list out of date.
   const SLOTS = 4;
-  const G = { open: false, root: null, pages: [], p: 0, top: [], quiet: null };
+  const G = { open: false, root: null, pages: [], p: 0, top: [], quiet: null,
+    timer: null };
   const postList = () => S.items.filter(it => it.kind !== "story");
 
   // ------------------------------------------------------------- painting
@@ -1191,12 +1192,36 @@ export async function browse(el, at = null) {
     // loading sentence would never finish on its own. Here the settle is the
     // press, exactly as scrolling into the tail is the press in the deck.
     if (p >= pageCount() - 3 && S.unseen.more && !S.unseen.busy) loadUnseen();
+    armDwell();
+  }
+
+  // R9/R10: four posts count only if their page is still on the glass a moment
+  // later. The four are read at fire time rather than captured here, so a page
+  // that a batch refilled can never hand a mark to a post that is not on it —
+  // and `G.top` stays a list of pks, which is what `closeGrid` reads.
+  function armDwell() {
+    clearTimeout(G.timer);        // the single owner of `G.timer`
+    G.timer = setTimeout(() => {
+      G.timer = null;
+      if (!G.open || G.p !== pageIndex()) return;   // R10: not the page any more
+      const p = G.p;
+      const four = postList().slice(p * SLOTS, p * SLOTS + SLOTS);
+      for (const it of four) {
+        if (it.seen) continue;     // already counted: one queue entry per post
+        it.seen = true;
+        H.markSeenLocally(it.pk);
+      }
+      if (four[0]) rememberPk(four[0].pk);   // never a tail page's `undefined`
+    }, VIEW_MS);
   }
 
   // Capture, because that is how a descendant scroller reaches a listener: so
   // every handler filters on the target, and a tile's album is not a page event.
   function onGridScroll(e) {
     if (e.target !== G.root) return;
+    // Moving to another page cancels the mark: a page that flashed past is not
+    // a page anybody read. A tile's own album scroll never reaches this line.
+    clearTimeout(G.timer); G.timer = null;
     clearTimeout(G.quiet); G.quiet = setTimeout(gridSettle, SETTLE_MS);
   }
 
@@ -1262,6 +1287,9 @@ export async function browse(el, at = null) {
     G.root.addEventListener("click", onGridTap);
     G.root.addEventListener("keydown", onGridTapKey);
     G.root.focus();
+    // Opening the grid is a settle: the page is on the glass now, and the dwell
+    // has to be armed here or the first page never counts.
+    armDwell();
   }
 
   // A named post wins (P3's click-to-open); otherwise the page's own top-left
@@ -1272,6 +1300,9 @@ export async function browse(el, at = null) {
     const back = want ? S.items.find(it => it.pk === want) : null;
     G.open = false;
     clearTimeout(G.quiet);
+    // Pressing 1× before the dwell ends marks nothing here; the card that comes
+    // back is marked once, by the deck's own `activate()` below.
+    clearTimeout(G.timer); G.timer = null;
     G.root.removeEventListener("scroll", onGridScroll, true);
     G.root.removeEventListener("scrollend", gridSettle, true);
     G.root.removeEventListener("click", onGridTap);
@@ -1305,6 +1336,8 @@ export async function browse(el, at = null) {
   function refreshGrid() {
     if (!G.open) return;
     const at = G.p;
+    // The page under this index may be a different one after the batch, so the
+    // dwell in flight is dropped by `armDwell`'s own clear and re-armed below.
     if (G.pages.length !== pageCount()) {
       G.root.innerHTML = "";
       buildShells();
@@ -1312,6 +1345,7 @@ export async function browse(el, at = null) {
     G.p = Math.min(at, pageCount() - 1);
     paintAround(G.p);
     G.root.scrollTop = G.p * G.root.clientHeight;
+    armDwell();
   }
 
   // ------------------------------------------------------------- movement
