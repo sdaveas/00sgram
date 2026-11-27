@@ -382,6 +382,14 @@ export async function browse(el, at = null) {
     bindTail(S.tailNode, () => paintTail());
   }
 
+  // One owner per tail: the deck repaints its own slide, the grid the page. Used
+  // by `loadOlder`'s "nothing grew" branch, its catch, and `retry`, because a
+  // batch that changed nothing is exactly what the tail has to say.
+  function repaintTails() {
+    paintTail();
+    if (G.open) paintPage(G.p);
+  }
+
   function renderAll() {
     stage.innerHTML = "";
     S.nodes = [];
@@ -490,6 +498,14 @@ export async function browse(el, at = null) {
       v.setAttribute("src", v.getAttribute("data-src"));
       v.preload = "auto";
       v.load();
+    }
+    // The grid paused this film in place and its own card is back on the glass:
+    // the element never left, so its `currentTime` is already the resume point.
+    // A film the reader had paused stays paused — the transport is their press.
+    const keep = S.keepTime;
+    if (keep && v.closest?.(".bslide")?.dataset.pk === keep.pk) {
+      S.keepTime = null;
+      if (!keep.was) return;    // `playing` is v, so the transport can resume it
     }
     // Starting a film whose first frame is not decoded yet is the black flash:
     // the poster goes away the moment playback starts. Wait for the frame.
@@ -809,7 +825,9 @@ export async function browse(el, at = null) {
         if (S.closed) return;
         const newest = lead?.items?.[0];
         const firstAt = S.items[0]?.taken_at || 0;
-        if (newest && (newest.taken_at || 0) > firstAt) {
+        // A pk with no `S.nodes` entry desynchronises the deck, and the grid is
+        // the view on the glass: a mid-grid arrival waits for the next mount.
+        if (newest && !G.open && (newest.taken_at || 0) > firstAt) {
           S.items.unshift(newest);
           S.total += 1;          // it is a card of this deck now
         }
@@ -830,6 +848,7 @@ export async function browse(el, at = null) {
       if (S.closed) return;
       if (S.items.length > from) appendItems(S.items.slice(from));
       paintTail();
+      refreshGrid();
     });
   }
 
@@ -1009,18 +1028,23 @@ export async function browse(el, at = null) {
       if (S.items.length > before) {
         S.added += S.items.length - before;
         appendItems(S.items.slice(before));
-        // Reading `scrollHeight` forces the layout the new cards need. Without
-        // it the scroll below clamps against the old end and the deck lands
-        // back on the tail, so the older button looked like it did nothing.
-        void stage.scrollHeight;
-        goTo(before, true);    // the first card of the batch, not the stop block
+        // Under the grid the deck is hidden: its offset is not the reader's
+        // place, and the page model is the thing that went stale.
+        if (G.open) refreshGrid();
+        else {
+          // Reading `scrollHeight` forces the layout the new cards need. Without
+          // it the scroll below clamps against the old end and the deck lands
+          // back on the tail, so the older button looked like it did nothing.
+          void stage.scrollHeight;
+          goTo(before, true);  // the first card of the batch, not the stop block
+        }
       } else {
-        paintTail();
+        repaintTails();
       }
     } catch (err) {
       if (err?.status === 401) return;
       S.older.failed = true;
-      paintTail();
+      repaintTails();
     } finally {
       S.older.busy = false;
     }
@@ -1108,7 +1132,12 @@ export async function browse(el, at = null) {
     const posts = postList();
     const four = posts.slice(p * SLOTS, p * SLOTS + SLOTS);
     const tail = p === pageCount() - 1 && four.length < SLOTS;
-    const key = four.map(it => it.pk).join(" ") + (tail ? " +tail" : "");
+    // The tail's state is part of what it draws: a batch that changed nothing
+    // still changes "loading" into "nothing older is stored".
+    const state = S.unseen.failed ? "fail" : S.unseen.more ? "load"
+      : S.older.failed ? "err" : S.older.fetched
+        ? (S.older.next_cursor ? "more" : "end") : "fresh";
+    const key = four.map(it => it.pk).join(" ") + (tail ? ` +tail:${state}` : "");
     if (node.dataset.pks === key) return;
     node.dataset.pks = key;
     // A page with no posts is the tail alone: one full cell, not a hole.
@@ -1139,6 +1168,18 @@ export async function browse(el, at = null) {
         ? "instant" : "smooth" });
   }
 
+  // The grid's keys page and nothing else: no film starts on the glass, and an
+  // arrow never reaches a tile's album (R13). Anything unclaimed still swallows
+  // the press, so a key pressed here cannot move the deck underneath.
+  function gridKey(e) {
+    e.preventDefault();
+    const last = pageCount() - 1;
+    if (e.key === "ArrowDown" || e.key === "PageDown") goPage(G.p + 1);
+    else if (e.key === "ArrowUp" || e.key === "PageUp") goPage(G.p - 1);
+    else if (e.key === "Home") goPage(0);
+    else if (e.key === "End") goPage(last);
+  }
+
   // The page index is the whole of this phase's grid state: what is marked seen
   // (P5) and what is opened (P3) both hang off it.
   function settlePage() {
@@ -1146,6 +1187,10 @@ export async function browse(el, at = null) {
     G.p = p;
     G.top = postList().slice(p * SLOTS, p * SLOTS + SLOTS).map(it => it.pk);
     paintAround(p);
+    // `activate`/`prefetch` are gated while the grid is up, so the tail's
+    // loading sentence would never finish on its own. Here the settle is the
+    // press, exactly as scrolling into the tail is the press in the deck.
+    if (p >= pageCount() - 3 && S.unseen.more && !S.unseen.busy) loadUnseen();
   }
 
   // Capture, because that is how a descendant scroller reaches a listener: so
@@ -1188,6 +1233,14 @@ export async function browse(el, at = null) {
 
   function openGrid() {
     if (G.open) return;
+    // The film on the glass pauses in place. `setPlaying(null)` is where
+    // `currentTime = 0` lives, so it is not the grid's pause button.
+    const v = currentVideo(S.nodes[S.i]);
+    if (v) {
+      S.keepTime = { pk: S.items[S.i]?.pk, t: v.currentTime, was: !v.paused };
+      v.pause();
+      playing = null;
+    }
     clearTimeout(S.storyTimer);
     G.p = entryPage();
     G.top = postList().slice(G.p * SLOTS, G.p * SLOTS + SLOTS).map(it => it.pk);
@@ -1231,7 +1284,17 @@ export async function browse(el, at = null) {
     // write it has not run: the returned card is named here or the previous one
     // is the one marked seen.
     S.i = Math.max(0, back ? S.items.indexOf(back) : S.i);
+    // The saved position belongs to the card that was paused. A different card
+    // coming back must not consume it — a film of another pk cannot resume it.
+    if (S.keepTime && S.keepTime.pk !== S.items[S.i]?.pk) S.keepTime = null;
     goTo(S.i, true);
+    // The offset may already be the one on the glass, so no `scroll` fires and
+    // nothing would settle: the card would stay dead.
+    if (!S.closed) activate();
+    // `activate()` may have taken the keep (a film on the returned card). Under
+    // reduced motion it pauses instead and never reads it, so an unmatched keep
+    // would sit here and swallow the reader's next press on play.
+    S.keepTime = null;
     root.querySelector("[data-act=zoom]")?.focus();
     return true;
   }
@@ -1356,28 +1419,34 @@ export async function browse(el, at = null) {
     S.quiet = setTimeout(() => onSettle(e), SETTLE_MS);
   }
 
+  // One ordered head, because the gate order is the behaviour: what is focused
+  // is read first, Escape is answered before either view claims it, then the
+  // grid owns every other key while it is up.
   function onKey(e) {
     if (S.closed || e.repeat) return;
+    // A focused control owns its own keys: Space on a button is that button's
+    // press, and on the seek bar it is the bar's. Tiles are `[role=button]`, so
+    // they are read as controls without being real buttons.
+    const inControl = !!e.target?.closest?.(
+      "[data-act], [role=button], input, textarea, select, a, button");
     // The sheet owns Escape while it is up: the platform closes it, and the
     // deck must not read the same press as "leave".
     if (e.key === "Escape") {
       const sheet = root.querySelector(".bsheet");
       if (sheet && sheet.getAttribute("open") !== null) return;
       e.preventDefault();
-      return leave();
+      return G.open ? closeGrid() : leave();   // close the view, not the mode
     }
-    // A focused control owns its own keys: Space on a button is that button's
-    // press, and on the seek bar it is the bar's. Only the deck itself gets the
-    // shortcuts. Without this the deck swallowed Space before the button saw it,
-    // and toggled whichever film happened to be playing instead.
-    const inControl = !!e.target?.closest?.(
-      "[data-act], input, textarea, select, a, button");
+    if (G.open) {
+      // The tail's own button, and a tile, are presses, not shortcuts.
+      if (inControl && (e.key === " " || e.key === "Enter")) return;
+      return gridKey(e);
+    }
+    if (inControl) return;
     if (e.key === " " || e.key === "Spacebar") {
-      if (inControl) return;
       e.preventDefault();
       return togglePlay();
     }
-    if (inControl) return;
     let handled = true;
     // Down is next, and the keys move the same scroller a thumb moves.
     if (e.key === "ArrowDown") goTo(S.i + 1);
@@ -1399,13 +1468,18 @@ export async function browse(el, at = null) {
     S.unseen.failed = false;
     if (again) again();
     else {
-      paintTail();
+      repaintTails();
       loadUnseen();
     }
   }
 
   function leave() {
     if (S.closed) return;
+    // The grid comes down before the teardown, but `S.closed` is set first:
+    // `closeGrid`'s `activate()` would otherwise start a film on a deck that is
+    // removed two lines later. `cleanup` sets it too; both orders agree.
+    S.closed = true;
+    closeGrid();
     cleanup();
     H.exit();
   }
@@ -1430,6 +1504,9 @@ export async function browse(el, at = null) {
   // Forty cards down, the only way back is forty swipes. The newest card is one
   // press away, and the control is absent where it would do nothing.
   const toNewest = () => {
+    // The grid first: scrolling a hidden deck is a press that looks like nothing
+    // happened, and returning keeps `activate()`'s card honest.
+    if (G.open) closeGrid();
     // The control leads the settle: a press that looks like nothing happened
     // until the scroll ends is a press people press again.
     root.querySelector('[data-act="newest"]').hidden = true;
@@ -1445,6 +1522,10 @@ export async function browse(el, at = null) {
   async function fresh() {
     if (newCount() > 0 && typeof confirm === "function"
         && !confirm(STR.freshAsk)) return;
+    // A remount under an open grid would leave it over a deck that no longer
+    // exists, so the view comes down first — after the confirm, so a "no" does
+    // not close anything.
+    if (G.open) closeGrid();
     try {
       await H.beginSession({
         mode: H.state.session?.mode || "unseen",

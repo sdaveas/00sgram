@@ -20,6 +20,8 @@ const { El, doc } = dom;
 
 // ---------------------------------------------------------------- fixture
 const calls = [];
+const seen = [];          // what activate() marked, in order
+const exits = { n: 0 };
 let api = {};
 const state = {
   session: { id: "s1", remaining: 12 },
@@ -33,8 +35,8 @@ browseView.init({
     c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])),
   when: () => "",
   navigate: () => {},
-  exit: () => {},
-  markSeenLocally: pk => state.feed.seenLocal.add(pk),
+  exit: () => { exits.n += 1; },
+  markSeenLocally: pk => { seen.push(pk); state.feed.seenLocal.add(pk); },
   loadBase: async () => {},
   mutedPref: () => true,
   rememberMute: () => {},
@@ -283,6 +285,234 @@ ok((cg.handlers.click || []).length === 0 && (cg.handlers.keydown || []).length 
   "and the tile tap/key listeners go with it, so a re-open cannot stack them");
 ok(!c.stage.classList.contains("is-behind"),
   "and the deck is not left hidden behind it");
+
+// ------------------------------------------------------------------ keys
+// Escape closes the view, not the mode. The sheet guard sits above both, and
+// the grid gate sits above every other key.
+{
+  const k = await mount(12);
+  k.zoom().fire("click");
+  ok(!!k.grid(), "the grid is up before the key test");
+  const before = exits.n;
+  const press = key => dom.doc.fire("keydown", { key, preventDefault() {} });
+  press("Escape");
+  ok(k.grid() === null, "Escape over the grid takes the grid down");
+  ok(exits.n === before, "and does not leave the mode");
+  press("Escape");
+  ok(exits.n === before + 1, "a second Escape does leave, because there is nothing to close");
+}
+
+// The grid's own keys page by four and never move the deck underneath.
+{
+  const k = await mount(12);          // 13 cells: four pages
+  k.zoom().fire("click");
+  const g = k.grid();
+  const tile = g.children[0].querySelector(".bslot");
+  const strip = tile.querySelector(".bslot-pics");
+  strip.scrollLeft = 400;
+  const at = () => g.scrollTop;
+  const press = key => dom.doc.fire("keydown", { key, preventDefault() {} });
+  press("ArrowDown");
+  ok(at() === 800, "ArrowDown is one page down in the grid");
+  dom.settle(g);
+  press("ArrowDown");
+  ok(at() === 1600, "and another press is the page after it");
+  dom.settle(g);
+  press("Home");
+  ok(at() === 0, "Home is the first page");
+  dom.settle(g);
+  press("End");
+  ok(at() === 3 * 800, "End is the last page");
+  dom.settle(g);
+  // The end block's own button owns its keys: the grid must let Space through
+  // instead of preventDefault-ing it into a page that does nothing.
+  const older = g.querySelector('[data-act="older"]');
+  const ev = { key: " ", target: older, preventDefault() { ev.hit = true; } };
+  dom.doc.fire("keydown", ev);
+  ok(!!older && !ev.hit && at() === 3 * 800,
+    "Space on the tail's own button is the button's press, not a page turn");
+  ok(tile.querySelector(".bslot-pics") === strip && strip.scrollLeft === 400,
+    "no page key reached a tile's album");
+  press("ArrowRight");
+  ok(strip.scrollLeft === 400 && at() === 3 * 800,
+    "a key the grid does not claim still pages nothing and moves no album");
+  ok(k.stage.scrollTop === 0,
+    "and none of them moved the deck hidden underneath (R13)");
+  k.stop();
+}
+
+// ------------------------------------------------------- the glass is silent
+// `visibility:hidden` does not stop media; the gate does. Opening the grid on a
+// film pauses it, and a settle behind the grid starts nothing.
+{
+  const s = await mount(4);
+  await s.settleDeck(0);              // card 0 is a film
+  const v = s.stage.querySelector("video");
+  ok(v?.plays === 1 && v.paused === false, "the deck plays the film on the glass");
+  v.plays = 0;
+  s.zoom().fire("click");
+  ok(v.paused === true, "opening the grid pauses that film in place");
+  dom.fire(s.stage, "scroll");
+  dom.settle(s.stage);
+  await new Promise(r => setTimeout(r, 0));
+  ok(v.plays === 0, "no scroll behind the grid starts a film");
+  s.stop();
+}
+
+// --------------------------------------------------- back at its own second
+// The grid must not rewind: the film comes back where it was, and playing.
+{
+  const r = await mount(4);
+  await r.settleDeck(0);
+  const v = r.stage.querySelector("video");
+  v.currentTime = 3.5;
+  r.zoom().fire("click");
+  ok(v.paused === true, "the grid pauses the film at 3.5s");
+  r.zoom().fire("click");
+  ok(v.currentTime === 3.5, "closing resumes it at its own time, not at zero");
+  ok(v.paused === false, "and the film is playing again");
+  r.stop();
+}
+// The capture is unconditional: a film the reader had paused themselves is not
+// started by the grid closing — the transport is their press, not ours.
+{
+  const q = await mount(4);
+  await q.settleDeck(0);
+  const v = q.stage.querySelector("video");
+  v.currentTime = 2;
+  v.pause();
+  q.zoom().fire("click");
+  q.zoom().fire("click");
+  ok(v.paused === true && v.currentTime === 2,
+    "a film the reader had paused comes back paused, at its own second");
+  q.stop();
+}
+
+// ------------------------------------------------------------- teardown, live
+// Leaving from the grid starts nothing on a page that is removed a line later.
+{
+  const t = await mount(4);
+  await t.settleDeck(0);
+  const v = t.stage.querySelector("video");
+  v.plays = 0;
+  t.zoom().fire("click");
+  t.stop();
+  ok(v.plays === 0, "cleanup over the grid starts no film");
+  ok(t.root.querySelector(".bgrid") === null, "and leaves no grid behind");
+}
+// The exit control can be pressed while the grid is up: that is the same
+// teardown, and it must not start a film on the way out either.
+{
+  const x = await mount(4);
+  await x.settleDeck(0);
+  const v = x.stage.querySelector("video");
+  v.plays = 0;
+  const before = exits.n;
+  x.zoom().fire("click");
+  x.root.querySelector('[data-act="exit"]').fire("click");
+  ok(v.plays === 0, "the exit control over an open grid starts no film");
+  ok(exits.n === before + 1 && x.root.querySelector(".bgrid") === null,
+    "and takes the grid and the deck down together");
+}
+
+// ------------------------------------------------------------ the tail's state
+// A batch that brought nothing is the tail's answer, and the grid draws it.
+{
+  const z = await mount(3, { "/api/older": () => ({ items: [], next_cursor: null }) });
+  z.zoom().fire("click");
+  const g = z.grid();
+  const slot = () => g.querySelector(".bslot.is-tail");
+  ok(!!slot()?.querySelector('[data-act="older"]'),
+    "the grid's tail starts with the way further back");
+  slot().querySelector('[data-act="older"]').fire("click");
+  await new Promise(r => setTimeout(r, 0));
+  ok(slot()?.textContent.includes(STR.noOlder),
+    "a batch of nothing turns the grid's tail into the sentence, not a dead button");
+  z.stop();
+}
+// The same batch can end on the deck's own end block while the grid is up: one
+// owner per tail means both are repainted by the same call.
+{
+  const z = await mount(3, { "/api/older": () => ({ items: [], next_cursor: null }) });
+  z.zoom().fire("click");
+  const g = z.grid();
+  z.stage.querySelector('[data-act="older"]').fire("click");
+  await new Promise(r => setTimeout(r, 0));
+  ok(g.querySelector(".bslot.is-tail")?.textContent.includes(STR.noOlder),
+    "and a batch that ended on the deck's tail repaints the grid's too");
+  z.stop();
+}
+// A failed batch is the deck's sentence in the grid's tail, and the way back is
+// still pressable — that is what a retry is here.
+{
+  const f = await mount(3, { "/api/older": () => { throw new Error("nope"); } });
+  f.zoom().fire("click");
+  const g = f.grid();
+  g.querySelector('.bslot.is-tail [data-act="older"]').fire("click");
+  await new Promise(r => setTimeout(r, 0));
+  ok(!!g.querySelector(".bslot.is-tail")?.textContent.includes(STR.failed),
+    "a failed batch says so in the grid's tail");
+  ok(!!g.querySelector('.bslot.is-tail [data-act="older"]'),
+    "and the press that failed can be made again");
+  f.stop();
+}
+// A failed unseen run is the one case with a real retry control, and the grid
+// draws the deck's own block rather than a spinner for ever.
+{
+  const r = await mount(0, { "/api/feed": () => { throw new Error("nope"); } });
+  r.zoom().fire("click");
+  ok(!!r.grid()?.querySelector('.bslot.is-tail [data-act="retry"]'),
+    "a failed unseen run puts the deck's retry button inside the grid's tail");
+  r.stop();
+}
+
+// ------------------------------------------------------- the unseen run, hungry
+// `activate`/`prefetch` are gated while the grid is up, so without a settle-time
+// prefetch the grid's tail could say «Φορτώνω…» for ever.
+{
+  const p = await mount(3, {
+    "/api/feed": path => (path.includes("cursor=c1")
+      ? { items: [post(10), post(11)], next_cursor: null, tail_cursor: "1_10" }
+      : { items: [post(0), post(1), post(2)], next_cursor: "c1",
+          tail_cursor: "1_0" }),
+  });
+  p.zoom().fire("click");
+  const g = p.grid();
+  ok(g.children.length === 1, "three posts are one page, with the tail on it");
+  calls.length = 0;
+  dom.settle(g);                       // settled on the only, and last, page
+  await new Promise(r => setTimeout(r, 0));
+  ok(calls.filter(c => c.startsWith("GET /api/feed")
+    && c.includes("cursor=c1")).length === 1,
+    "settling on the last page asks for the next one, once");
+  ok(g.children.length === 2, "and the page that arrived is in the grid");
+  ok(g.children[0].querySelectorAll(".bslot").map(s => s.getAttribute("data-pk")).join()
+    === "p0,p1,p2,p10",
+    "with the arrival painted into the page the reader is on, not only the deck");
+  ok(!!g.children[1].querySelector(".bslot.is-tail"),
+    "and the tail moves to the page it now belongs to");
+  p.stop();
+}
+
+// ------------------------------------------------- the card that comes back
+// Closing marks the returned card through the deck's own `activate`, once, and
+// nothing while the grid is up (that is P5's job).
+{
+  const m = await mount(12);
+  await m.settleDeck(0);
+  m.zoom().fire("click");
+  const g = m.grid();
+  g.scrollTop = 800;                   // page 1 is p4..p7
+  dom.settle(g);
+  await new Promise(r => setTimeout(r, 0));
+  ok(seen.length >= 1 && !seen.includes("p4"),
+    "settling a grid page marks nothing: the grid does not call markSeenLocally");
+  seen.length = 0;
+  m.zoom().fire("click");
+  ok(seen.join() === "p4",
+    "closing marks the page's top-left card seen, once, through activate");
+  m.stop();
+}
 
 console.log(fail ? `\n${fail} FAILED` : "\nall ok");
 process.exit(fail ? 1 : 0);
