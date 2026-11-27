@@ -1109,20 +1109,22 @@ export async function browse(el, at = null) {
 
   // Every page is a shell from the first frame, so page seven has a real offset
   // before its pictures do. Only the content of p-1, p, p+1 is painted.
+  function shell() {
+    const node = document.createElement("div");
+    node.className = "bpage";
+    // A tile whose file never arrived says so in the deck's own sentence. One
+    // capture listener per page, so a repaint never rebinds anything.
+    node.addEventListener("error", e => {
+      const pic = e.target.closest?.(".bslot-pic");
+      if (pic) pic.innerHTML = `<p class="bfail">${esc(STR.imgFailed)}</p>`;
+    }, true);
+    G.root.append(node);
+    G.pages.push(node);
+  }
+
   function buildShells() {
     G.pages = [];
-    for (let p = 0; p < pageCount(); p++) {
-      const node = document.createElement("div");
-      node.className = "bpage";
-      // A tile whose file never arrived says so in the deck's own sentence. One
-      // capture listener per page, so a repaint never rebinds anything.
-      node.addEventListener("error", e => {
-        const pic = e.target.closest?.(".bslot-pic");
-        if (pic) pic.innerHTML = `<p class="bfail">${esc(STR.imgFailed)}</p>`;
-      }, true);
-      G.root.append(node);
-      G.pages.push(node);
-    }
+    for (let p = 0; p < pageCount(); p++) shell();
   }
 
   // Repainting is not free: it recreates the tiles and resets every album to
@@ -1140,10 +1142,22 @@ export async function browse(el, at = null) {
         ? (S.older.next_cursor ? "more" : "end") : "fresh";
     const key = four.map(it => it.pk).join(" ") + (tail ? ` +tail:${state}` : "");
     if (node.dataset.pks === key) return;
+    // A repaint recreates every tile, and a tile's album is the reader's own
+    // state: carry each strip's position across by pk, or a batch arriving under
+    // the page throws the swipe away (R3, R7).
+    const albums = new Map();
+    for (const old of node.querySelectorAll(".bslot[data-pk]")) {
+      const strip = old.querySelector(".bslot-pics");
+      if (strip?.scrollLeft) albums.set(old.dataset.pk, strip.scrollLeft);
+    }
     node.dataset.pks = key;
     // A page with no posts is the tail alone: one full cell, not a hole.
     node.classList.toggle("is-tail", four.length === 0);
     node.innerHTML = four.map(slotHTML).join("") + (tail ? tailSlotHTML() : "");
+    for (const now of node.querySelectorAll(".bslot[data-pk]")) {
+      const at = albums.get(now.dataset.pk);
+      if (at) now.querySelector(".bslot-pics").scrollLeft = at;
+    }
     const slot = node.querySelector(".bslot.is-tail");
     if (slot) bindTail(slot, () => paintPage(p));
   }
@@ -1336,12 +1350,11 @@ export async function browse(el, at = null) {
   function refreshGrid() {
     if (!G.open) return;
     const at = G.p;
-    // The page under this index may be a different one after the batch, so the
-    // dwell in flight is dropped by `armDwell`'s own clear and re-armed below.
-    if (G.pages.length !== pageCount()) {
-      G.root.innerHTML = "";
-      buildShells();
-    }
+    // A batch only ever appends to the deck, so the page count only grows: add
+    // the missing shells and leave every existing page alone. Rebuilding them
+    // threw away each tile's album and its scrolled position (R3, R7) — the
+    // batch lands while the reader is looking at the page.
+    while (G.pages.length < pageCount()) shell();
     G.p = Math.min(at, pageCount() - 1);
     paintAround(G.p);
     G.root.scrollTop = G.p * G.root.clientHeight;

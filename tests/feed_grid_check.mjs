@@ -494,6 +494,62 @@ ok(!c.stage.classList.contains("is-behind"),
   p.stop();
 }
 
+// A batch landing under the open grid appends pages. It must not rebuild the
+// pages the reader is not looking at: their albums are the reader's own state,
+// and a rebuild resets every one of them to picture one (R3, R7).
+{
+  const q = await mount(12, {
+    "/api/feed": path => (path.includes("cursor=c1")
+      ? { items: Array.from({ length: 6 }, (_, i) => post(40 + i)),
+          next_cursor: null, tail_cursor: "1_40" }
+      : { items: Array.from({ length: 12 }, (_, i) => post(i)),
+          next_cursor: "c1", tail_cursor: "1_0" }),
+  });
+  q.zoom().fire("click");
+  const g = q.grid();
+  const page0 = g.children[0];
+  const tile0 = page0.querySelector(".bslot");
+  g.scrollTop = 3 * 800;               // the last page, where the batch lands
+  dom.settle(g);
+  await new Promise(r => setTimeout(r, 0));
+  ok(g.children.length > 4, "a batch past the last page adds pages");
+  ok(g.children[0] === page0 && page0.querySelector(".bslot") === tile0,
+    "and the pages the reader is not on keep their own tiles");
+  q.stop();
+}
+
+// A batch repaints the page it lands on; the album the reader swiped there is
+// still theirs afterwards (R3, R7).
+{
+  const many = Array.from({ length: 10 }, (_, i) => post(i, i === 8
+    ? { resources: [
+        { idx: 0, type: "video", thumb: "/t8", full: "/v8", poster: true },
+        { idx: 1, type: "video", thumb: "/t8b", full: "/v8b", poster: true },
+      ] }
+    : {}));
+  const q = await mount(10, {
+    "/api/feed": path => (path.includes("cursor=c1")
+      ? { items: Array.from({ length: 6 }, (_, i) => post(40 + i)),
+          next_cursor: null, tail_cursor: "1_40" }
+      : { items: many, next_cursor: "c1", tail_cursor: "1_0" }),
+  });
+  q.zoom().fire("click");
+  const g = q.grid();
+  g.scrollTop = 2 * 800;               // the last page: p8, p9 and the tail
+  dom.settle(g);
+  const strip = g.children[2].querySelector('.bslot[data-pk="p8"] .bslot-pics');
+  strip.scrollLeft = 400;
+  await new Promise(r => setTimeout(r, 0));
+  dom.settle(g);                       // the prefetch lands while we are here
+  await new Promise(r => setTimeout(r, 0));
+  const after = g.children[2].querySelector('.bslot[data-pk="p8"] .bslot-pics');
+  ok(g.children[2].querySelectorAll(".bslot").length === 4,
+    "the batch fills the page the reader is on");
+  ok(after?.scrollLeft === 400,
+    "and the album they swiped there is where they left it");
+  q.stop();
+}
+
 // ------------------------------------------------- the card that comes back
 // Closing marks the returned card through the deck's own `activate`, once, and
 // nothing while the grid is up (that is P5's job).
