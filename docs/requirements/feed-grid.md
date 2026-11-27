@@ -55,10 +55,10 @@ Each is EARS: **When** \<trigger\>, the system **shall** \<response\>.
     a ring by showing it.
 12. When the grid is showing its last page, the system shall put the deck's
     existing end-of-the-stream card (the one with the `Παλαιότερα…` control) in
-    the first free tile — and, when that page is full, on a page of its own — so
-    the grid never shows an empty hole and the way further back always exists.
-    The grid's projection is every post in the deck (unseen run plus the archive
-    the deck appended), not unseen posts only.
+    the first free tile, and on a page of its own when the last page of posts is
+    full, so the way further back always exists. A partial page's remaining
+    cells stay empty (black). The grid's projection is every post in the deck
+    (unseen run plus the archive the deck appended), not unseen posts only.
 13. When the grid is on the glass and the device has a keyboard, `ArrowDown` /
     `PageDown` shall move one page forward and `ArrowUp` / `PageUp` one page back;
     the arrow keys shall not change any tile's album.

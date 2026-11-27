@@ -75,15 +75,20 @@ const postList = () => S.items.filter(it => it.kind !== "story");   // R11
    *default* size — `PAGE = 10` gives 11 cells):
 
 ```css
-/* Tail sharing a page: it starts at the first free cell and spans the rest of
-   the grid, so no cell is ever empty. */
-.bslot.is-tail { grid-column: 1 / -1; }
-/* Tail alone on its page: one full cell, centred like the deck's own tail. */
+/* The tail is one cell, auto-placed after the last post — never a span. A span
+   of `1 / -1` looks right at n=1,2,9,10 and pushes the tail into an implicit
+   third row at n=3 and n=11, leaving a hole and shrinking the three posts
+   (measured in Chromium at 390x844). Cells after it on a partial page stay
+   black, which is what a grid's last row is. */
+.bslot.is-tail { }              /* placement is the grid's; only the page varies */
 .bpage.is-tail { grid-template-columns: 100%; grid-template-rows: 100%; }
+.bslot.is-tail .bend { height: 100%; }
 ```
 
 `paintPage` adds `is-tail` to the page only when it holds no posts, and
-`is-tail` to the slot whenever the tail shares the page.
+`is-tail` to the slot whenever the tail shares the page. `tests/grid_probe.py`
+measures every awkward size in Chromium at 390×844 and 320×568: no slot may sit
+in a third row, and the tail must sit inside its own page.
 
 ### Scroll discipline (round-2 blocking 1 / real 3)
 

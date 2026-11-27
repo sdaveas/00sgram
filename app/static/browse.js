@@ -232,6 +232,8 @@ export async function browse(el, at = null) {
               title="${esc(STR.browseFreshTitle)}">${esc(STR.browseFresh)}</button>
       <button type="button" class="bexit" data-act="exit"
               title="${esc(STR.inbox)}">${esc(STR.inbox)}</button>
+      <button type="button" class="bzoom" data-act="zoom"
+              aria-label="${esc(STR.gridOpen)}" title="${esc(STR.gridOpen)}">1×</button>
     </div>
     <div class="bstage"></div>
     <dialog class="bsheet"></dialog>`;
@@ -239,6 +241,13 @@ export async function browse(el, at = null) {
   el.append(root);
   const stage = root.querySelector(".bstage");
   const height = () => stage.clientHeight || 1;
+
+  // The grid: a second way to read the same array, never a second stream. Its
+  // projection is a function of `S.items` (below), so an older batch or a
+  // dropped story card can never leave a stored list out of date.
+  const SLOTS = 4;
+  const G = { open: false, root: null, pages: [], p: 0, top: [], quiet: null };
+  const postList = () => S.items.filter(it => it.kind !== "story");
 
   // ------------------------------------------------------------- painting
 
@@ -357,13 +366,20 @@ export async function browse(el, at = null) {
     </div>`;
   }
 
+  // One owner per tail: the deck's last slide and a grid page's last slot draw
+  // the same end block with the same two buttons, so the buttons are bound in
+  // one place and each caller names its own repaint.
+  function bindTail(node, paint) {
+    node.querySelector('[data-act="older"]')
+      ?.addEventListener("click", () => { loadOlder().finally(paint); });
+    node.querySelector('[data-act="retry"]')
+      ?.addEventListener("click", () => { retry(); paint(); });
+  }
+
   function paintTail() {
     if (!S.tailNode) return;
     S.tailNode.innerHTML = tailHTML();
-    const b = (act, fn) => S.tailNode.querySelector(`[data-act="${act}"]`)
-      ?.addEventListener("click", fn);
-    b("older", loadOlder);
-    b("retry", retry);
+    bindTail(S.tailNode, () => paintTail());
   }
 
   function renderAll() {
@@ -1010,6 +1026,201 @@ export async function browse(el, at = null) {
     }
   }
 
+  // ------------------------------------------------------------- the grid
+
+  // Pages of four posts plus the tail: the `+1` is what makes the "older"
+  // control exist at exactly four, exactly eight, and every size in between.
+  const pageCount = () =>
+    Math.max(1, Math.ceil((postList().length + 1) / SLOTS));
+
+  // R2 amended: the page that *contains* the card on the glass. A story card or
+  // the tail is not a tile, so the nearest post above it is the entry.
+  function entryPost() {
+    const at = S.items[S.i];
+    if (at && at.kind !== "story") return at;
+    for (let k = Math.min(S.i, S.items.length) - 1; k >= 0; k--)
+      if (S.items[k].kind !== "story") return S.items[k];
+    return postList()[0] || null;
+  }
+
+  const entryPage = () => {
+    const i = postList().indexOf(entryPost());
+    return i < 0 ? 0 : Math.floor(i / SLOTS);
+  };
+
+  // A tile is a still, never a player: four films would mean four decoders and
+  // a mute arbiter. Nothing in the grid can call `play()`.
+  function slotHTML(it) {
+    const who = it.account?.username || it.account?.pk || "";
+    const face = it.account?.pic
+      ? `<img class="bavatar" src="${esc(it.account.pic)}" alt="">` : "";
+    const res = pics(it);
+    const cells = (res.length ? res : [null]).map(p => (p
+      ? `<div class="bslot-pic"><img class="bmedia" src="${esc(p.thumb || p.full)}"
+           alt="" loading="lazy" draggable="false"></div>`
+      : `<div class="bslot-pic"><p class="bfail">${esc(STR.imgFailed)}</p></div>`
+    )).join("");
+    return `<div class="bslot" role="button" tabindex="0" data-pk="${esc(it.pk)}"
+      ><div class="bslot-pics">${cells}</div>
+      <p class="bslot-who">${face}<span>${esc(who)}</span></p></div>`;
+  }
+
+  // The tail slot carries no role and no tabindex: it contains a real button.
+  function tailSlotHTML() {
+    return `<div class="bslot is-tail"><div class="bend">${tailHTML()}</div></div>`;
+  }
+
+  // Every page is a shell from the first frame, so page seven has a real offset
+  // before its pictures do. Only the content of p-1, p, p+1 is painted.
+  function buildShells() {
+    G.pages = [];
+    for (let p = 0; p < pageCount(); p++) {
+      const node = document.createElement("div");
+      node.className = "bpage";
+      // A tile whose file never arrived says so in the deck's own sentence. One
+      // capture listener per page, so a repaint never rebinds anything.
+      node.addEventListener("error", e => {
+        const pic = e.target.closest?.(".bslot-pic");
+        if (pic) pic.innerHTML = `<p class="bfail">${esc(STR.imgFailed)}</p>`;
+      }, true);
+      G.root.append(node);
+      G.pages.push(node);
+    }
+  }
+
+  // Repainting is not free: it recreates the tiles and resets every album to
+  // picture one, so a page that would render identically is left alone.
+  function paintPage(p) {
+    const node = G.pages[p];
+    if (!node) return;
+    const posts = postList();
+    const four = posts.slice(p * SLOTS, p * SLOTS + SLOTS);
+    const tail = p === pageCount() - 1 && four.length < SLOTS;
+    const key = four.map(it => it.pk).join(" ") + (tail ? " +tail" : "");
+    if (node.dataset.pks === key) return;
+    node.dataset.pks = key;
+    // A page with no posts is the tail alone: one full cell, not a hole.
+    node.classList.toggle("is-tail", four.length === 0);
+    node.innerHTML = four.map(slotHTML).join("") + (tail ? tailSlotHTML() : "");
+    const slot = node.querySelector(".bslot.is-tail");
+    if (slot) bindTail(slot, () => paintPage(p));
+  }
+
+  function paintAround(p) {
+    for (const k of [p - 1, p, p + 1])
+      if (k >= 0 && k < G.pages.length) paintPage(k);   // up as well as down
+  }
+
+  // Clamped at both ends: iOS rubber-band leaves a negative offset.
+  function pageIndex() {
+    return Math.max(0, Math.min(pageCount() - 1,
+      Math.round(G.root.scrollTop / (G.root.clientHeight || 1))));
+  }
+
+  // The deck's own rule for a far jump: past two pages it lands instantly,
+  // because sixteen pages of fly-by is disorienting and `scroll-snap-stop:
+  // always` can stop a smooth scroll mid-flight.
+  function goPage(p) {
+    const k = Math.max(0, Math.min(pageCount() - 1, p));
+    G.root.scrollTo({ top: k * G.root.clientHeight,
+      behavior: reducedMotion() || Math.abs(k - G.p) > 2
+        ? "instant" : "smooth" });
+  }
+
+  // The page index is the whole of this phase's grid state: what is marked seen
+  // (P5) and what is opened (P3) both hang off it.
+  function settlePage() {
+    const p = pageIndex();
+    G.p = p;
+    G.top = postList().slice(p * SLOTS, p * SLOTS + SLOTS).map(it => it.pk);
+    paintAround(p);
+  }
+
+  // Capture, because that is how a descendant scroller reaches a listener: so
+  // every handler filters on the target, and a tile's album is not a page event.
+  function onGridScroll(e) {
+    if (e.target !== G.root) return;
+    clearTimeout(G.quiet); G.quiet = setTimeout(gridSettle, SETTLE_MS);
+  }
+
+  function gridSettle(e) {
+    if (e && e.target !== G.root) return;
+    clearTimeout(G.quiet);
+    settlePage();
+  }
+
+  // The label is the current mode; the accessible name is the action.
+  function zoomLabel() {
+    const b = root.querySelector("[data-act=zoom]");
+    if (!b) return;
+    const open = G.open;
+    b.textContent = open ? "2×" : "1×";
+    const act = open ? STR.gridClose : STR.gridOpen;
+    b.setAttribute("aria-label", act);
+    b.setAttribute("title", act);
+  }
+
+  function openGrid() {
+    if (G.open) return;
+    clearTimeout(S.storyTimer);
+    G.p = entryPage();
+    G.top = postList().slice(G.p * SLOTS, G.p * SLOTS + SLOTS).map(it => it.pk);
+    G.root = document.createElement("div");
+    G.root.className = "bgrid";
+    G.root.tabIndex = -1;
+    G.root.setAttribute("role", "group");
+    G.root.setAttribute("aria-label", STR.grid);
+    // Between the deck and the sheet, so the sheet stays on top of both.
+    root.insertBefore(G.root, root.querySelector(".bsheet"));
+    stage.classList.add("is-behind");
+    G.open = true;
+    buildShells();
+    paintAround(G.p);
+    G.root.scrollTop = G.p * G.root.clientHeight;
+    zoomLabel();
+    G.root.addEventListener("scroll", onGridScroll, true);
+    G.root.addEventListener("scrollend", gridSettle, true);
+    G.root.focus();
+  }
+
+  // A named post wins (P3's click-to-open); otherwise the page's own top-left
+  // is the card to come back to, because that is the page that was on the glass.
+  function closeGrid(pk = null) {
+    if (!G.open) return false;
+    const want = pk || G.top?.[0] || null;
+    const back = want ? S.items.find(it => it.pk === want) : null;
+    G.open = false;
+    clearTimeout(G.quiet);
+    G.root.removeEventListener("scroll", onGridScroll, true);
+    G.root.removeEventListener("scrollend", gridSettle, true);
+    G.root.remove();
+    G.root = null; G.pages = []; G.top = [];
+    stage.classList.remove("is-behind");
+    zoomLabel();
+    // `activate()` (P4) reads `S.i`, not the offset, and the settle that would
+    // write it has not run: the returned card is named here or the previous one
+    // is the one marked seen.
+    S.i = Math.max(0, back ? S.items.indexOf(back) : S.i);
+    goTo(S.i, true);
+    root.querySelector("[data-act=zoom]")?.focus();
+    return true;
+  }
+
+  // A batch arrived under the grid: the shell list is the only thing that can be
+  // stale, and only pages whose pk key changed are repainted. The reader is on
+  // the same page, so the offset goes back where it was.
+  function refreshGrid() {
+    if (!G.open) return;
+    const at = G.p;
+    if (G.pages.length !== pageCount()) {
+      G.root.innerHTML = "";
+      buildShells();
+    }
+    G.p = Math.min(at, pageCount() - 1);
+    paintAround(G.p);
+    G.root.scrollTop = G.p * G.root.clientHeight;
+  }
+
   // ------------------------------------------------------------- movement
 
   // The deck reads its position, it never writes one: the browser moves, and the
@@ -1048,6 +1259,9 @@ export async function browse(el, at = null) {
   // played, marked seen and fetched. Nothing before, nothing in the middle.
   function activate() {
     if (S.closed) return;
+    // The grid owns the glass: the deck neither plays, downloads, settles nor
+    // marks while it is up.
+    if (G.open) return;
     paintNewest();
     const it = S.items[S.i];
     if (S.storyOpen && S.storyOpen !== (it?.kind === "story" ? it.account_pk : null))
@@ -1080,7 +1294,7 @@ export async function browse(el, at = null) {
   }
 
   function onSettle(e) {
-    if (S.closed) return;
+    if (S.closed || G.open) return;
     const target = e?.target;
     if (target && target !== stage) {
       // A nested scroller settled: the album strip inside one card.
@@ -1102,7 +1316,7 @@ export async function browse(el, at = null) {
   }
 
   function onScroll(e) {
-    if (S.closed) return;
+    if (S.closed || G.open) return;
     // Moving off the card cancels its dwell: the story was not watched.
     clearTimeout(S.storyTimer);
     S.storyTimer = null;
@@ -1305,6 +1519,9 @@ export async function browse(el, at = null) {
       ?.removeEventListener("click", toNewest);
     stage.removeEventListener("scrollend", onSettle, true);
     stage.removeEventListener("scroll", onScroll, true);
+    // `S.closed` is already true, so the grid comes down without starting a film
+    // on a deck that is removed on the next line.
+    closeGrid();
     root.remove();
   }
 
@@ -1313,6 +1530,12 @@ export async function browse(el, at = null) {
   root.querySelector('[data-act="fresh"]').addEventListener("click", fresh);
   root.querySelector('[data-act="newest"]')
     .addEventListener("click", toNewest);
+  // The fourth chrome control is the mode: it says which one is up and toggles
+  // it. Mounting paints the label, so the deck reads "1×" before a press.
+  root.querySelector('[data-act="zoom"]').addEventListener("click", () => {
+    if (G.open) closeGrid(); else openGrid();
+  });
+  zoomLabel();
   // A press on the dimmed glass is a "no", like every other sheet.
   root.querySelector(".bsheet")?.addEventListener("click", e => {
     if (e.target === root.querySelector(".bsheet")) closeLinks(e.target);

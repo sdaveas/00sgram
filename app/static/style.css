@@ -195,6 +195,73 @@ html.mode-browse body { overflow: hidden; }
   touch-action: pan-x pan-y; scrollbar-width: none;
 }
 .bpics::-webkit-scrollbar { display: none; }
+
+/* The grid is the same deck read four at a time: a second scroller over the
+   glass, pages of four, native vertical snap like the stage's. Absolute
+   positioning resolves against `.browse`'s *padding* box (CSS 2.1 §10.1), so
+   `inset: 0` would start at y=0 under the notch while `.bstage`, being static,
+   starts after the safe area. The insets are therefore named here. */
+.bgrid {
+  position: absolute; left: 0; right: 0;
+  top: env(safe-area-inset-top, 0px);
+  bottom: env(safe-area-inset-bottom, 0px);
+  overflow-y: auto; overflow-x: hidden;
+  scroll-snap-type: y mandatory; overscroll-behavior: contain;
+  /* Same reason as the stage: pages are appended below the glass, and the
+     browser's scroll anchoring moving the offset afterwards is a jump. */
+  overflow-anchor: none;
+  touch-action: pan-y; scrollbar-width: none;
+}
+.bgrid::-webkit-scrollbar { display: none; }
+.bgrid:focus { outline: none; }
+/* A page is the glass: a shell of four cells before any picture loads, so page
+   seven has an offset before its tiles do. */
+.bpage {
+  height: 100%; scroll-snap-align: start; scroll-snap-stop: always;
+  display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr;
+  gap: 2px; box-sizing: border-box; padding: 2px;
+}
+/* The tail is one cell, auto-placed after the last post — never a span. A span
+   of `1 / -1` looks right at n=1,2,9,10 and pushes the tail into an implicit
+   third row at n=3 and n=11, leaving a hole and shrinking the three posts
+   (measured in Chromium at 390x844). Cells after it on a partial page stay
+   black, which is what a grid's last row is. */
+/* Tail alone on its page: one full cell, centred like the deck's own tail. */
+.bpage.is-tail { grid-template-columns: 100%; grid-template-rows: 100%; }
+.bslot.is-tail .bend { height: 100%; }
+/* One tile: its pictures on their own strip, the name under them — the same
+   shape as the card, small enough that four fit without a scroll. */
+.bslot {
+  min-width: 0; min-height: 0; overflow: hidden;
+  display: grid; grid-template-rows: minmax(0, 1fr) auto;
+  background: #000;
+}
+/* One strip per tile, the same sideways snap axis as the card's album: a drag
+   on a tile moves that tile only, because it is a scroller of its own. */
+.bslot-pics {
+  display: flex; min-height: 0; overflow-x: auto; overflow-y: hidden;
+  scroll-snap-type: x mandatory; overscroll-behavior-x: contain;
+  touch-action: pan-x pan-y; scrollbar-width: none;
+}
+.bslot-pics::-webkit-scrollbar { display: none; }
+.bslot-pic {
+  flex: 0 0 100%; height: 100%; min-height: 0;
+  scroll-snap-align: center; scroll-snap-stop: always;
+  display: grid; place-items: center;
+}
+/* A tile is a still: cropped to its cell, never letterboxed with two black bars
+   around it the way the full card's `contain` picture is. */
+.bslot-pic .bmedia { width: 100%; height: 100%; object-fit: cover; }
+.bslot-who {
+  margin: 0; padding: 2px 6px; font-size: 12px; white-space: nowrap;
+  display: flex; align-items: center; gap: 6px;
+}
+.bslot-who span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.bslot-who .bavatar { width: 18px; height: 18px; }
+/* The deck stays mounted under the grid, so every offset and height read keeps
+   working — but it is not on the glass, and nothing on it may show through. */
+.bstage.is-behind { visibility: hidden; }
+
 .bpic {
   flex: 0 0 100%; height: 100%; min-height: 0;
   scroll-snap-align: center; scroll-snap-stop: always;
@@ -268,6 +335,11 @@ html.mode-browse body { overflow: hidden; }
   top: calc(env(safe-area-inset-top, 0px) + 8px); right: 8px; }
 .bchrome button { height: 44px; min-height: 44px; padding: 0 12px;
   font-size: 13px; }
+/* The mode is a wordless label, so it is measured in characters: the three
+   Greek chrome labels beside it are wide, and 44px keeps the row on a 320px
+   glass. `.bchrome` is named so the row's own padding rule does not win. */
+.bchrome .bzoom { min-width: 44px; padding: 0 8px;
+  font-variant-numeric: tabular-nums; }
 
 /* The author's own attachments: tagged accounts, the place, the song. Read-only,
    and the only links in the deck — `--link` is navy, which is invisible here. */

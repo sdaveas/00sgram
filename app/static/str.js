@@ -27,6 +27,11 @@ export const STR = {
   imgFailed: "Η εικόνα δεν κατέβηκε.",
   vidFailed: "Το βίντεο δεν άνοιξε.",
 
+  // the grid: the same deck, four at a time
+  grid: "Τέσσερα τη φορά",
+  gridOpen: "Τέσσερα τη φορά",
+  gridClose: "Μία τη φορά",
+
   // the transport under a film
   play: "Αναπαραγωγή",
   pause: "Παύση",
