@@ -1096,9 +1096,15 @@ export async function browse(el, at = null) {
     const kind = res[0]?.type === "video" ? STR.unitVideo : STR.unitPhoto;
     const label = `${who} — ${res.length > 1
       ? STR.photoN(1, res.length, kind) : kind}`;
+    // A tile holding several posts says so: the same marks the inbox card
+    // carries, one dot per picture, the lit one following the swipe.
+    const marks = res.length > 1
+      ? `<div class="mb-marks">${res.map((_, i) =>
+        `<span class="mb-mark${i ? "" : " is-on"}"></span>`).join("")}</div>`
+      : "";
     return `<div class="bslot" role="button" tabindex="0" data-pk="${esc(it.pk)}"
       aria-label="${esc(label)}"
-      ><div class="bslot-pics">${cells}</div>
+      ><div class="bslot-pics">${cells}</div>${marks}
       <p class="bslot-who">${face}<span>${esc(who)}</span></p></div>`;
   }
 
@@ -1125,6 +1131,15 @@ export async function browse(el, at = null) {
   function buildShells() {
     G.pages = [];
     for (let p = 0; p < pageCount(); p++) shell();
+  }
+
+  // The lit dot is the picture the reader settled on, read off the strip rather
+  // than remembered — same rule as the inbox card's marks.
+  function lightMarks(strip) {
+    const marks = strip.closest(".bslot")?.querySelectorAll(".mb-mark");
+    if (!marks?.length) return;
+    const i = Math.round(strip.scrollLeft / (strip.clientWidth || 1));
+    marks.forEach((d, k) => d.classList.toggle("is-on", k === i));
   }
 
   // Repainting is not free: it recreates the tiles and resets every album to
@@ -1155,8 +1170,15 @@ export async function browse(el, at = null) {
     node.classList.toggle("is-tail", four.length === 0);
     node.innerHTML = four.map(slotHTML).join("") + (tail ? tailSlotHTML() : "");
     for (const now of node.querySelectorAll(".bslot[data-pk]")) {
+      const strip = now.querySelector(".bslot-pics");
       const at = albums.get(now.dataset.pk);
-      if (at) now.querySelector(".bslot-pics").scrollLeft = at;
+      if (at) strip.scrollLeft = at;
+      // One listener per strip, bound on the node the innerHTML just created, so
+      // a repaint replaces it rather than adding a second one.
+      if (strip.querySelectorAll(".bslot-pic").length > 1) {
+        lightMarks(strip);
+        strip.addEventListener("scroll", () => lightMarks(strip), { passive: true });
+      }
     }
     const slot = node.querySelector(".bslot.is-tail");
     if (slot) bindTail(slot, () => paintPage(p));

@@ -317,6 +317,39 @@ def flip_away_and_back(page):
       return s ? {pk: s.closest('.bslot').dataset.pk, left: s.scrollLeft} : null; }""")
 
 
+def marks_state(page, pk):
+    """One dot per picture, exactly one lit — and which one."""
+    return page.evaluate("""pk => { const s = document.querySelector(
+        '.bslot[data-pk="' + pk + '"]');
+      const d = [...s.querySelectorAll('.mb-mark')];
+      return {n: d.length, pics: s.querySelectorAll('.bslot-pic').length,
+              lit: d.reduce((acc, x, k) => x.classList.contains('is-on')
+                   ? [...acc, k] : acc, [])}; }""", pk)
+
+
+def check_marks(page, tag):
+    """The tile says how many posts it holds, and the swipe moves the light."""
+    found = find_album(page)
+    ok(found is not None, f"{tag} a tile with more than one picture was found")
+    if not found:
+        return
+    m0 = marks_state(page, found["pk"])
+    page.evaluate("""pk => { const s = document.querySelector(
+        '.bslot[data-pk="' + pk + '"] .bslot-pics');
+      if (s) s.scrollLeft = 0; }""", found["pk"])
+    settle(page, 400)
+    m0 = marks_state(page, found["pk"])
+    ok(m0["n"] == m0["pics"] > 1 and m0["lit"] == [0],
+       f"{tag} the tile shows one mark per picture, first lit "
+       f"({m0['n']} marks, {m0['pics']} pictures, lit {m0['lit']})")
+    left = walk_album(page, found)
+    settle(page, 400)
+    m1 = marks_state(page, found["pk"])
+    ok(len(m1["lit"]) == 1 and m1["lit"][0] > 0,
+       f"{tag} the swipe lit the next mark (scrollLeft {left} of "
+       f"{found['w']}px, lit {m1['lit']} of {m1['n']})")
+
+
 def check_album_survives(page, tag):
     """3: a tile's album position survives a page settle (same node)."""
     found = find_album(page)
@@ -659,6 +692,7 @@ def run_size(browser, w, h, tag):
     settle(page, 400)
     check_grid_shots(page, tag)
     check_album_survives(page, tag)
+    check_marks(page, tag)
     check_album_control(page, tag)
     go_home(page)
     check_flips(page, tag)
