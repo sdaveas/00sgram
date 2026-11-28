@@ -166,7 +166,10 @@ function slotHTML(it) {
 - Accessibility: the tail slot carries **no** role or tabindex (it contains a
   real `<button>`); tile labels are username + kind + position, so four posts by
   one account are distinguishable.
-- `object-fit: cover` in a tile, `contain` in the 1× card.
+- `object-fit: contain` in a tile, and in the 1× card. **Amended after the owner
+  used it:** cover was the earlier choice (a full-bleed cell), but a quarter is
+  rarely the picture's shape, so it cropped what the author framed. The tile
+  letterboxes instead; the black is the page's own background and costs nothing.
 
 ### Failed pictures
 

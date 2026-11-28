@@ -249,9 +249,9 @@ html.mode-browse body { overflow: hidden; }
   scroll-snap-align: center; scroll-snap-stop: always;
   display: grid; place-items: center;
 }
-/* A tile is a still: cropped to its cell, never letterboxed with two black bars
-   around it the way the full card's `contain` picture is. */
-.bslot-pic .bmedia { width: 100%; height: 100%; object-fit: cover; }
+/* A tile is a still, shown whole: the quarter is not the picture's shape, so
+   `contain` letterboxes rather than cropping what the author framed. */
+.bslot-pic .bmedia { width: 100%; height: 100%; object-fit: contain; }
 .bslot-who {
   margin: 0; padding: 2px 6px; font-size: 12px; white-space: nowrap;
   display: flex; align-items: center; gap: 6px;

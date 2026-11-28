@@ -229,10 +229,14 @@ def check_grid_shots(page, tag):
               pks: s.map(x => x.dataset.pk),
               imgs: s.map(x => { const i = x.querySelector('img.bmedia');
                                 return i ? i.naturalWidth : 0; }),
+              fit: s.map(x => { const i = x.querySelector('img.bmedia');
+                                return i ? getComputedStyle(i).objectFit : ''; }),
               videos: g.querySelectorAll('video').length}; }""")
     ok(m["slots"] == 4, f"{tag} the page on the glass has four tiles ({m['slots']})")
     ok(all(wd > 0 for wd in m["imgs"]),
        f"{tag} every tile is a decoded still (naturalWidth {m['imgs']})")
+    ok(set(m["fit"]) == {"contain"},
+       f"{tag} every still fits its quarter whole (object-fit {m['fit']})")
     ok(m["videos"] == 0, f"{tag} the grid holds no <video> ({m['videos']})")
 
     ov = page.evaluate("""() => { const g = document.querySelector('.bgrid');
