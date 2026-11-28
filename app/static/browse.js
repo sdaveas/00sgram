@@ -1281,8 +1281,45 @@ export async function browse(el, at = null) {
   // A tap on a tile, or Enter/Space on it, is one request: that post at 1×. Both
   // are delegated to the scroller once per open, so a repaint cannot stack them.
   function onGridTap(e) {
+    // The click that ends a drag is not a request to open the post.
+    if (G.dragged && performance.now() - G.dragged < 400) return;
     const slot = e.target.closest?.(".bslot[data-pk]");
     if (slot) closeGrid(slot.dataset.pk);
+  }
+
+  // Touch and a trackpad already drag a tile's album: it is a native sideways
+  // scroller. A mouse cannot — a wheel only goes sideways with Shift held — so
+  // a mouse drag moves the strip by hand and the picture it lands nearest to is
+  // chosen on release.
+  function onGridDrag(e) {
+    const strip = e.target.closest?.(".bslot-pics");
+    if (!strip || e.pointerType !== "mouse" || e.button !== 0) return;
+    const startX = e.clientX;
+    const startLeft = strip.scrollLeft;
+    let moved = 0;
+    // Mandatory snap re-snaps the box after every offset we set, so it is off
+    // for the length of the drag and back on for the release.
+    strip.style.scrollSnapType = "none";
+    strip.setPointerCapture?.(e.pointerId);
+    const move = ev => {
+      const dx = ev.clientX - startX;
+      moved = Math.max(moved, Math.abs(dx));
+      strip.scrollLeft = startLeft - dx;
+    };
+    const up = () => {
+      strip.removeEventListener("pointermove", move);
+      strip.removeEventListener("pointerup", up);
+      strip.removeEventListener("pointercancel", up);
+      strip.style.scrollSnapType = "";
+      const w = strip.clientWidth || 1;
+      strip.scrollTo({ left: Math.round(strip.scrollLeft / w) * w,
+        behavior: reducedMotion() ? "instant" : "smooth" });
+      if (moved > 8) G.dragged = performance.now();
+    };
+    strip.addEventListener("pointermove", move);
+    strip.addEventListener("pointerup", up);
+    strip.addEventListener("pointercancel", up);
+    e.preventDefault();
   }
 
   function onGridTapKey(e) {
@@ -1320,6 +1357,7 @@ export async function browse(el, at = null) {
     zoomLabel();
     G.root.addEventListener("scroll", onGridScroll, true);
     G.root.addEventListener("scrollend", gridSettle, true);
+    G.root.addEventListener("pointerdown", onGridDrag);
     G.root.addEventListener("click", onGridTap);
     G.root.addEventListener("keydown", onGridTapKey);
     G.root.focus();
@@ -1341,6 +1379,7 @@ export async function browse(el, at = null) {
     clearTimeout(G.timer); G.timer = null;
     G.root.removeEventListener("scroll", onGridScroll, true);
     G.root.removeEventListener("scrollend", gridSettle, true);
+    G.root.removeEventListener("pointerdown", onGridDrag);
     G.root.removeEventListener("click", onGridTap);
     G.root.removeEventListener("keydown", onGridTapKey);
     G.root.remove();

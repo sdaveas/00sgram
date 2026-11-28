@@ -348,6 +348,20 @@ def check_marks(page, tag):
     ok(len(m1["lit"]) == 1 and m1["lit"][0] > 0,
        f"{tag} the swipe lit the next mark (scrollLeft {left} of "
        f"{found['w']}px, lit {m1['lit']} of {m1['n']})")
+    # A mouse cannot wheel sideways without Shift, so the tile takes a drag —
+    # and the click that ends one must not open the post.
+    page.mouse.move(found["x"] - 40, found["y"])
+    page.mouse.down()
+    for dx in range(-40, 141, 20):
+        page.mouse.move(found["x"] + dx, found["y"])
+        page.wait_for_timeout(20)
+    page.mouse.up()
+    settle(page, 600)
+    m2 = marks_state(page, found["pk"])
+    still = page.evaluate("() => !!document.querySelector('.bgrid')")
+    ok(m2["lit"] == [0] and still,
+       f"{tag} a mouse drag swiped back to the first picture, without opening "
+       f"the post (lit {m2['lit']}, grid up {still})")
 
 
 def check_album_survives(page, tag):
