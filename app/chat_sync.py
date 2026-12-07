@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
+import time
 
 from . import igd, store
 
@@ -36,6 +37,9 @@ def sync_once(provider, conn: sqlite3.Connection, max_threads: int = 5) -> dict:
     except Exception as exc:                # noqa: BLE001 — a scrape is never a crash
         return {"threads": 0, "messages": 0, "skipped": 0,
                 "error": f"{type(exc).__name__}: {exc}"}
+    # The relay polls `GET /api/chat` every 20 s; without this row that request
+    # had to scrape Instagram itself, once per poll, for ever.
+    store.set_meta_json(conn, "ig_chat_list", {"at": int(time.time()), "rows": rows})
 
     seen = store.ig_last_ids(conn)
     # Already newest activity first: `thread_rows` sorts on last_ts.

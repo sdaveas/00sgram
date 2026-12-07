@@ -6,3 +6,6 @@ data/
 .playwright-mcp/
 /*.png
 docs/shots/
+
+# runtime relay database (real messages live here)
+relay/

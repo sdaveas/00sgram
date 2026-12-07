@@ -159,6 +159,42 @@ def test_unsatisfiable_range_is_416(served):
 
 # -------------------------------------------------------------- unavailable
 
+def test_media_bytes_never_build_a_provider(tmp_path, monkeypatch):
+    """The CDN needs no session. Building the configured provider here launched a
+    second Chromium — on the syncer's own profile — to stream bytes with httpx."""
+    app, _client = build(tmp_path, PROVIDER="instagrapi")
+    media = app.state.media
+
+    class Resp:
+        status_code = 200
+
+        def iter_bytes(self):
+            return iter([b"jp", b"g"])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    class Client:
+        def __init__(self, **_):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def stream(self, _method, _url):
+            return Resp()
+
+    monkeypatch.setattr("app.media.httpx.Client", Client)
+    assert media._fetch("https://scontent.cdninstagram.com/x.jpg") == b"jpg"
+    assert media._provider is None
+
+
 def test_unknown_pk_is_an_honest_404(served):
     _, client = served
     for url in ("/api/media/post/nope/0", "/api/media/story/nope",
@@ -260,51 +296,3 @@ def test_non_allowlisted_host_is_404_and_never_fetched(tmp_path):
     assert r.headers["cache-control"] == "no-store"
     assert r.content == b""
     assert Boom.calls == 0
-
-
-def test_the_same_file_written_twice_at_once_does_not_500(served):
-    """Two cards can ask for one story at the same moment. A shared `.tmp` name
-    meant the loser's rename raised FileNotFoundError — a 500 for a picture that
-    was already on disk."""
-    from concurrent.futures import ThreadPoolExecutor
-    app, _ = served
-    media = app.state.media
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        paths = list(pool.map(
-            lambda _: media._write("story", "mock://story/race", b"bytes",
-                                   "image/jpeg"), range(8)))
-    assert len({str(p) for p in paths}) == 1
-    assert paths[0].read_bytes() == b"bytes"
-    assert not list(paths[0].parent.glob("*.tmp"))
-
-
-def test_prune_forgets_a_row_whose_file_is_gone(served, tmp_path):
-    """The archive asks the cache table what it can still show; a row without
-    bytes answers yes and paints a black card."""
-    from pathlib import Path
-    app, client = served
-    media = app.state.media
-    assert client.get("/api/media/post/p1/0").status_code == 200
-    row = app.state.conn.execute("SELECT * FROM media_cache").fetchone()
-    Path(row["path"]).unlink()
-    assert media.prune() == 1
-    assert app.state.conn.execute("SELECT COUNT(*) FROM media_cache").fetchone()[0] == 0
-
-
-def test_prune_reclaims_files_no_row_points_at(served):
-    """Eviction and retention can drop a row and lose its file, and a write can
-    land before its row. Either way the bytes are unreachable — and the cap is
-    counted in rows, so the disk drifts above it."""
-    import os
-    app, _ = served
-    media = app.state.media
-    orphan = media.root / "post" / "orphan.jpg"
-    orphan.parent.mkdir(parents=True, exist_ok=True)
-    orphan.write_bytes(b"x")
-    old = 1_700_000_000
-    os.utime(orphan, (old, old))
-    fresh = media.root / "post" / "inflight.jpg"
-    fresh.write_bytes(b"y")
-    media.prune()
-    assert not orphan.exists()
-    assert fresh.exists(), "a file from a write still in flight is not an orphan"

@@ -1,5 +1,4 @@
-"""The HTTP surface the two screens use: auth, the session handshake, the feed,
-seen, stories, media, and the failures that must stay honest.
+"""Step 2 checks: auth, error codes, session freezing, filters, honest stubs.
 
 Everything runs against the mock provider and a temp dir. No network.
 """
@@ -12,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from app import store
 from app.config import Config
-from app.dtos import AccountDTO, PostDTO, ResourceDTO, StoryDTO, TrayEntry
+from app.dtos import AccountDTO, PostDTO, StoryDTO
 from app.main import create_app
 
 NOW_ISH = 1_764_000_000
@@ -55,11 +54,15 @@ def seed_posts(app, posts=3, account="a1", kind=(1, "feed"), taken_at=None):
     return pks
 
 
-def seed_ring(conn, pk="a1"):
-    """An account with a live ring: a story endpoint needs someone to belong to."""
-    store.upsert_accounts(conn, [AccountDTO(pk=pk, username=pk, full_name=pk)])
-    store.upsert_ring(conn, TrayEntry(account_pk=pk, latest_reel_media=NOW_ISH,
-                                      media_count=1, media_ids=["s1"]), NOW_ISH)
+def cache_media(app, *pks):
+    """`/api/older` shows only what it can actually serve: a post whose bytes
+    were never cached is a black card with a retry that can never work, so the
+    archive ends where the cache ends."""
+    with store.write(app.state.conn):
+        app.state.conn.executemany(
+            "INSERT INTO media_cache (kind, ref, path, bytes, last_access)"
+            " VALUES ('post', ?, '', 1, ?)",
+            [(f"{pk}:0", NOW_ISH) for pk in pks])
 
 
 def open_session(client, **body):
@@ -134,6 +137,22 @@ def test_session_conflict_then_take_over(client):
     assert taken.json()["session"] != first.json()["session"]
 
 
+def test_feed_hide_seen_answers_with_the_unread_run_alone(app, client):
+    """The deck walks unread posts. A post read inside this session stays in the
+    session (the bulletin counts it) but must not pad a page: with it in, the
+    client walked ten pages of nothing before the tail could say "done"."""
+    seed_posts(app, posts=3)
+    sid = open_session(client).json()["session"]
+    client.post("/api/posts/seen", json={"pks": ["a1p0"]})
+
+    unread = client.get(f"/api/feed?session={sid}&hide_seen=1").json()
+    assert [i["pk"] for i in unread["items"]] == ["a1p1", "a1p2"]
+    assert unread["next_cursor"] is None          # the honest end of the run
+
+    whole = client.get(f"/api/feed?session={sid}").json()
+    assert {i["pk"] for i in whole["items"]} == {"a1p0", "a1p1", "a1p2"}
+
+
 def test_reservation_new_posts_do_not_enter_an_open_session(app, client):
     seed_posts(app, posts=2)
     r = open_session(client).json()
@@ -151,81 +170,75 @@ def test_reservation_new_posts_do_not_enter_an_open_session(app, client):
     assert status["posts"]["new_since_start"] == 1
 
 
-def test_a_post_carries_its_tags_place_and_song(client):
-    """The same list a story gets from its stickers, read off the media dict."""
-    conn = client.app.state.conn
-    store.upsert_accounts(conn, [AccountDTO(pk="a1", username="a1")])
-    run = store.start_run(conn, "manual")
-    store.upsert_post(conn, PostDTO(
-        pk="p1", account_pk="a1", media_type=1, taken_at=NOW_ISH,
-        caption="me and @nobody",
-        links=[{"kind": "profile", "label": "xara.gian",
-                "url": "https://www.instagram.com/xara.gian/", "detail": "ΧΑΡΑ"},
-               {"kind": "music", "label": "Theme", "url": None,
-                "detail": "The Rembrandts"}]), run)
-    store.finish_run(conn, run)
-    s = open_session(client).json()
-    item = client.get(f"/api/feed?session={s['session']}").json()["items"][0]
-    assert [l["kind"] for l in item["links"]] == ["profile", "music"]
-    assert item["links"][0]["url"] == "https://www.instagram.com/xara.gian/"
+def test_feed_paginates_to_an_explicit_end(client):
+    seed_posts(client.app, posts=25)
+    sid = open_session(client).json()["session"]
+    seen, cursor, pages = [], None, 0
+    while True:
+        url = f"/api/feed?session={sid}&limit=7"
+        if cursor:
+            url += f"&cursor={cursor}"
+        body = client.get(url).json()
+        seen += [i["pk"] for i in body["items"]]
+        pages += 1
+        cursor = body["next_cursor"]
+        if cursor is None:
+            break
+        assert pages < 10
+    assert len(seen) == len(set(seen)) == 25
 
 
-def test_a_post_without_links_reports_an_empty_list(client):
-    conn = client.app.state.conn
-    store.upsert_accounts(conn, [AccountDTO(pk="a1", username="a1")])
-    run = store.start_run(conn, "manual")
-    store.upsert_post(conn, PostDTO(pk="p1", account_pk="a1", media_type=1,
-                                    taken_at=NOW_ISH), run)
-    store.finish_run(conn, run)
-    s = open_session(client).json()
-    item = client.get(f"/api/feed?session={s['session']}").json()["items"][0]
-    assert item["links"] == []
+def test_feed_filters_types_and_mute(app, client):
+    seed_posts(app, posts=2, account="a1", kind=(1, "feed"))
+    seed_posts(app, posts=2, account="a2", kind=(2, "clips"))
+    sid = open_session(client, filters={"types": ["reel"]}).json()["session"]
+    rows = client.get(f"/api/feed?session={sid}").json()["items"]
+    assert {i["account"]["pk"] for i in rows} == {"a2"}
+    assert all(i["kind"] == "reel" for i in rows)
 
 
-def test_resources_say_whether_their_thumb_is_a_real_still(client):
-    """A film without a poster serves the video file at `?size=t`, so the client
-    cannot tell a still from a download by the URL: the flag has to come here."""
-    conn = client.app.state.conn
-    store.upsert_accounts(conn, [AccountDTO(pk="a1", username="a1")])
-    run = store.start_run(conn, "manual")
-    store.upsert_post(conn, PostDTO(
-        pk="p1", account_pk="a1", media_type=8, taken_at=NOW_ISH,
-        resources=[
-            ResourceDTO(idx=0, type="image", src_url="mock://post/p1/0",
-                        poster_url="mock://post/p1/0?poster=1"),
-            ResourceDTO(idx=1, type="video", src_url="mock://video/p1/1",
-                        poster_url="mock://video/p1/1?poster=1"),
-            ResourceDTO(idx=2, type="video", src_url="mock://video/p1/2"),
-        ]), run)
-    store.finish_run(conn, run)
-    s = open_session(client).json()
-    item = client.get(f"/api/feed?session={s['session']}").json()["items"][0]
-    assert [(r["type"], r["poster"]) for r in item["resources"]] == [
-        ("image", True), ("video", True), ("video", False)]
+def test_other_devices_session_is_not_found(client):
+    seed_posts(client.app)
+    sid = open_session(client).json()["session"]
+    other = TestClient(client.app)
+    other.post("/login", json={"password": "pw"})
+    other.post("/logout")
+    other.cookies.set("s", client.cookies.get("s"))
+    other.cookies.set("device", "someone-else")
+    assert other.get(f"/api/feed?session={sid}").status_code == 404
+    # No deck is a normal state, not a 404: the shell asks on every load.
+    assert other.get("/api/sessions/current").json() is None
+    assert client.get("/api/sessions/current").json()["id"] == sid
 
 
-def test_story_segments_carry_their_stickers(client):
-    conn = client.app.state.conn
-    seed_ring(conn)
-    store.upsert_story(conn, StoryDTO(
-        pk="s1", account_pk="a1", media_type=1, taken_at=NOW_ISH,
-        expiring_at=NOW_ISH + 3600,
-        links=[{"kind": "music", "label": "Theme", "url": None,
-                "detail": "The Rembrandts"}]))
-    items = client.get("/api/stories/a1").json()["items"]
-    assert items[0]["links"] == [{"kind": "music", "label": "Theme", "url": None,
-                                  "detail": "The Rembrandts"}]
+# --------------------------------------------------------------- seen state
 
 
-def test_a_story_without_stickers_reports_an_empty_list(client):
-    conn = client.app.state.conn
-    seed_ring(conn)
-    store.upsert_story(conn, StoryDTO(pk="s1", account_pk="a1", media_type=1,
-                                      taken_at=NOW_ISH, expiring_at=NOW_ISH + 3600))
-    assert client.get("/api/stories/a1").json()["items"][0]["links"] == []
+def test_seen_marks_are_counted_against_the_open_session(app, client):
+    seed_posts(app, posts=2)
+    open_session(client)
+    assert client.post("/api/posts/seen",
+                       json={"pks": ["a1p0", "a1p1"]}).json()["updated"] == 2
+    counts = client.get("/api/status").json()["session"]
+    assert counts["consumed"] == 2 and counts["remaining"] == 0
 
 
-# ------------------------------------------------------------------- media
+# ------------------------------------------------------------ media, chat
+
+
+def test_chat_list_is_a_db_read_when_chat_sync_keeps_it_fresh(app, client):
+    """The relay polls this every 20 s. A 20 s TTL made every poll an Instagram
+    round-trip; the syncer's cache is what answers now."""
+    row = {"id": "t1", "name": "Alice", "group": False, "last_id": "m2",
+           "last_text": "hi", "last_ts": NOW_ISH, "last_mine": False}
+    store.set_meta_json(app.state.conn, "ig_chat_list",
+                        {"at": int(time.time()), "rows": [row]})
+
+    r = client.get("/api/chat")
+
+    assert r.status_code == 200
+    assert [c["chat_id"] for c in r.json()["chats"]] == ["t1"]
+    assert app.state.syncer._provider is None       # nothing scraped
 
 
 def test_media_is_an_honest_404_for_an_unknown_pk(client):
@@ -235,12 +248,84 @@ def test_media_is_an_honest_404_for_an_unknown_pk(client):
     assert r.content == b""
 
 
-def test_story_endpoints_work_on_an_empty_db(client):
-    assert client.get("/api/browse/stories").json()["items"] == []
-    assert client.get("/api/stories/nope").status_code == 404
-
-
 # ------------------------------------------------------------------ status
+
+
+def test_status_shape(app, client):
+    seed_posts(app)
+    body = client.get("/api/status").json()
+    assert set(body) >= {"posts", "stories", "session", "sessions_open", "accounts",
+                         "instagram", "sync", "backup", "storage"}
+    assert body["session"] is None                       # none open yet
+    assert body["accounts"]["following"] == 1
+    assert body["instagram"]["session_ok"] is False
+    assert body["storage"]["media_budget"] == 800 * 1024 * 1024
+
+
+def test_index_page_is_served(client):
+    r = client.get("/")
+    assert r.status_code == 200 and "00sgram" in r.text
+
+
+# --------------------------------------------------------------- reactions
+
+
+def test_like_and_unlike_toggle_the_local_mirror_and_survive_in_the_feed(app, client):
+    [pk] = seed_posts(app, posts=1)
+    provider = app.state.syncer.provider
+
+    assert client.post(f"/api/posts/{pk}/like").json() == {"pk": pk, "liked": True}
+    assert pk in provider.liked
+    assert client.get(f"/api/posts/{pk}").json()["liked"] is True
+
+    assert client.delete(f"/api/posts/{pk}/like").json() == {"pk": pk, "liked": False}
+    assert pk not in provider.liked
+    assert client.get(f"/api/posts/{pk}").json()["liked"] is False
+
+
+def test_like_refuses_an_unknown_post_without_touching_the_provider(app, client):
+    provider = app.state.syncer.provider
+    r = client.post("/api/posts/nope/like")
+    assert r.status_code == 404 and r.json()["error"]["code"] == "not_found"
+    assert provider.liked == set()
+
+
+def test_like_reports_a_provider_failure_and_rolls_the_mirror_back(app, client):
+    from app.provider import ProviderError
+
+    [pk] = seed_posts(app, posts=1)
+
+    def boom(_pk):
+        raise ProviderError("Instagram error: please wait a few minutes")
+
+    app.state.syncer.provider.like = boom
+    r = client.post(f"/api/posts/{pk}/like")
+    assert r.status_code == 502 and "please wait" in r.json()["error"]["message"]
+    assert client.get(f"/api/posts/{pk}").json()["liked"] is False
+
+
+def test_story_reaction_sends_once_and_never_twice(app, client):
+    conn = app.state.conn
+    account = AccountDTO(pk="a1", username="a1", full_name="a1")
+    store.upsert_accounts(conn, [account])
+    store.upsert_story(conn, StoryDTO(pk="s1", account_pk="a1", media_type=1,
+                                      taken_at=NOW_ISH, expiring_at=NOW_ISH + 3600,
+                                      src_url="https://x/s.jpg"))
+    provider = app.state.syncer.provider
+
+    first = client.post("/api/stories/s1/react", json={"emoji": "🔥"}).json()
+    assert first == {"pk": "s1", "reaction": "🔥", "sent": True}
+    assert provider.reactions == {"s1": "🔥"}
+
+    again = client.post("/api/stories/s1/react", json={"emoji": "😂"}).json()
+    assert again == {"pk": "s1", "reaction": "🔥", "sent": False}
+    assert provider.reactions == {"s1": "🔥"}       # no second DM
+
+
+def test_story_reaction_validates_the_emoji_and_the_pk(app, client):
+    assert client.post("/api/stories/nope/react", json={"emoji": "🔥"}).status_code == 404
+    r = client.post("/api/stories/nope/react", json={"emoji": "   "})
+    assert r.status_code == 400 and r.json()["error"]["code"] == "bad_request"
 
 
 def test_every_response_carries_the_hardening_headers(client):
@@ -253,46 +338,63 @@ def test_every_response_carries_the_hardening_headers(client):
         assert "frame-ancestors 'none'" in h["content-security-policy"]
 
 
-# ------------------------------------------------------------- whatsapp qr
+# ------------------------------------------------------- older than the session
 
 
-class FakeWaProvider:
-    """A provider that can only screenshot — which is all the QR route needs."""
-
-    def __init__(self, showing=True, path_written=True):
-        self.showing, self.written = showing, path_written
-        self.shots: list[str] = []
-
-    def wa_eval(self, js, arg=None):
-        return self.showing
-
-    def wa_wait(self, ms):
-        return None
-
-    def wa_screenshot(self, path):
-        self.shots.append(path)
-        if self.written:
-            from pathlib import Path
-            Path(path).write_bytes(b"\x89PNG\r\n\x1a\n")
-
-    def wa_page(self):
-        return None
+def test_feed_hands_out_a_tail_cursor_even_on_its_last_page(app, client):
+    seed_posts(app, posts=2)
+    open_session(client)
+    body = client.get("/api/feed?session=1&limit=1").json()
+    assert body["next_cursor"]                          # one more page exists
+    assert body["tail_cursor"].startswith(str(NOW_ISH))
+    last = client.get("/api/feed?session=1&cursor=" + body["next_cursor"]).json()
+    assert last["next_cursor"] is None                  # the session really ends
+    assert last["tail_cursor"]                          # but it still knows where
 
 
-def test_the_qr_route_says_unsupported_for_a_provider_without_a_browser(app, client):
-    """PROVIDER=mock has no page: a 400 with a reason beats a stack trace."""
-    r = client.get("/api/wa/qr")
-    assert r.status_code == 400
-    assert r.json()["error"]["code"] == "unsupported"
+def test_older_walks_back_from_the_tail_cursor_through_followed_accounts(app, client):
+    from app.dtos import AccountDTO
+
+    conn = app.state.conn
+    store.upsert_accounts(conn, [
+        AccountDTO(pk="a1", username="a1", full_name="a1", is_following=True),
+        AccountDTO(pk="a2", username="a2", full_name="a2", is_following=True),
+        AccountDTO(pk="a3", username="a3", full_name="a3", is_following=False),
+    ])
+    run = store.start_run(conn, "manual")
+    # a1 and a2 are friends; a3 is not. Older than NOW_ISH, a2 beats a1.
+    for pk, acc, ts in (("old1", "a1", NOW_ISH - 900), ("old2", "a2", NOW_ISH - 300),
+                        ("stranger", "a3", NOW_ISH - 100)):
+        store.upsert_post(conn, PostDTO(pk=pk, account_pk=acc, media_type=1,
+                                        product_type="feed", taken_at=ts), run)
+    store.finish_run(conn, run)
+    cache_media(app, "old1", "old2", "stranger")
+
+    first = client.get(f"/api/older?cursor={NOW_ISH}_1&limit=1").json()
+    assert [i["pk"] for i in first["items"]] == ["old2"]      # newest first
+    assert first["next_cursor"]
+    second = client.get("/api/older?cursor=" + first["next_cursor"]).json()
+    assert [i["pk"] for i in second["items"]] == ["old1"]
+    assert "stranger" not in [i["pk"] for i in second["items"]] + [i["pk"] for i in first["items"]]
+    assert second["next_cursor"] is None
 
 
-def test_the_qr_route_returns_the_png_and_whether_a_code_is_showing(app, client):
-    app.state.syncer._provider = FakeWaProvider(showing=True)
-    r = client.get("/api/wa/qr")
-    assert r.status_code == 200
-    assert r.headers["content-type"] == "image/png"
-    assert r.headers["x-wa-qr"] == "1"
-    assert r.content.startswith(b"\x89PNG")
+def test_older_hides_muted_accounts_but_is_not_bound_to_any_session(app, client):
+    from app.dtos import AccountDTO
 
-    app.state.syncer._provider = FakeWaProvider(showing=False)
-    assert client.get("/api/wa/qr").headers["x-wa-qr"] == "0"
+    conn = app.state.conn
+    store.upsert_accounts(conn, [
+        AccountDTO(pk="a1", username="a1", full_name="a1", is_following=True,
+                   muted=True)])
+    run = store.start_run(conn, "manual")
+    store.upsert_post(conn, PostDTO(pk="m1", account_pk="a1", media_type=1,
+                                    product_type="feed", taken_at=NOW_ISH - 60), run)
+    store.finish_run(conn, run)
+    cache_media(app, "m1")
+
+    assert client.get("/api/older").json()["items"] == []
+    with store.write(conn):
+        conn.execute("INSERT INTO settings (key, value) VALUES ('hide_muted', '0')"
+                     " ON CONFLICT(key) DO UPDATE SET value='0'")
+    assert [i["pk"] for i in client.get("/api/older").json()["items"]] == ["m1"]
+

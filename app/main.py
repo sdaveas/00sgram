@@ -28,7 +28,7 @@ from .config import Config
 from .media import MediaStore, unavailable
 from .provider import ProviderError, SessionExpired
 from . import warelay
-from .sync import Syncer, start_scheduler
+from .sync import Syncer, start_idle_watchdog, start_scheduler
 from .telegram import start_poller
 from .wadirect import Wa
 
@@ -175,6 +175,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         # on a full cache has to bite at boot, not at the next picture.
         _app.state.media.evict()
         _thread, stop = start_scheduler(cfg, conn, _app.state.syncer)
+        start_idle_watchdog(_app.state.syncer, stop)
         chat_sync = start_chat_sync(cfg, conn, _app.state.syncer)
         poll = start_poller(cfg, conn)
         wa_relay = warelay.start_wa_relay(cfg, conn, _app.state.syncer)
@@ -412,12 +413,13 @@ def create_app(config: Config | None = None) -> FastAPI:
 
     @app.get("/api/feed")
     def feed(request: Request, session: int, cursor: str | None = None,
-             around_pk: str | None = None, limit: int = 20, a: Auth = Depends(auth)):
+             around_pk: str | None = None, limit: int = 20,
+             hide_seen: bool = False, a: Auth = Depends(auth)):
         if not 1 <= limit <= 20:
             raise ApiError("bad_request", 400, "limit must be 1..20")
         sess = _owned_session(session, a)
         rows, nxt = store.feed_page(conn, sess, limit=limit, cursor=cursor,
-                                    around_pk=around_pk)
+                                    around_pk=around_pk, unseen_only=hide_seen)
         counts = store.session_counts(conn, sess)
         if around_pk and rows:
             store.touch_last_rendered(conn, sess["id"], rows[0]["pk"])
@@ -463,6 +465,69 @@ def create_app(config: Config | None = None) -> FastAPI:
 
     # Writes to Instagram. One attempt, no retry: a like that may already have
     # landed must not be sent twice. The UI rolls back on a non-2xx.
+    def _set_like(pk: str, want: bool):
+        row = store.post_by_pk(conn, pk)
+        if row is None:
+            raise ApiError("not_found", 404, "no such post")
+        # Instagram is already in the state the tap asks for: a second click
+        # would be a write nobody asked for.
+        if bool(row["liked"]) == want:
+            return {"pk": pk, "liked": want}
+        with app.state.syncer.borrow() as provider:
+            if not hasattr(provider, "like"):
+                raise ApiError("unsupported", 400, "this provider cannot like")
+            try:
+                provider.like(pk) if want else provider.unlike(pk)
+            except (ProviderError, SessionExpired) as exc:
+                # Never mirror an outcome that did not happen; the UI's rollback
+                # and this row must agree.
+                raise ApiError("like_failed", 502, str(exc))
+        store.set_liked(conn, pk, want)
+        return {"pk": pk, "liked": want}
+
+    @app.get("/api/posts/{pk}")
+    def post_detail(pk: str, a: Auth = Depends(auth)):
+        row = store.post_by_pk(conn, pk)
+        if row is None:
+            raise ApiError("not_found", 404, "no such post")
+        return _item(row)
+
+    @app.post("/api/posts/{pk}/like")
+    def like_post(pk: str, a: Auth = Depends(auth)):
+        return _set_like(pk, True)
+
+    @app.delete("/api/posts/{pk}/like")
+    def unlike_post(pk: str, a: Auth = Depends(auth)):
+        return _set_like(pk, False)
+
+    @app.post("/api/stories/{pk}/react")
+    def react_to_story(pk: str, body: ReactBody, a: Auth = Depends(auth)):
+        emoji = body.emoji.strip()
+        if not emoji:
+            raise ApiError("bad_request", 400, "the emoji is empty")
+        row = conn.execute("SELECT reaction FROM stories WHERE pk=?",
+                           (pk,)).fetchone()
+        if row is None:
+            raise ApiError("not_found", 404, "no such story")
+        # One DM per story, ever: a second tap reports the first one, not a
+        # second send.
+        if not row["reaction"] and not store.claim_story_reaction(conn, pk, emoji):
+            row = conn.execute("SELECT reaction FROM stories WHERE pk=?",
+                               (pk,)).fetchone()
+        if row["reaction"]:
+            return {"pk": pk, "reaction": row["reaction"], "sent": False}
+        with app.state.syncer.borrow() as provider:
+            if not hasattr(provider, "react_to_story"):
+                store.release_story_reaction(conn, pk)
+                raise ApiError("unsupported", 400,
+                               "this provider cannot react to stories")
+            try:
+                provider.react_to_story(pk, emoji)
+            except (ProviderError, SessionExpired) as exc:
+                store.release_story_reaction(conn, pk)
+                raise ApiError("react_failed", 502, str(exc))
+        return {"pk": pk, "reaction": emoji, "sent": True}
+
     # ------------------------------------------------------------- history
 
     # ------------------------------------------------------------- stories
@@ -502,12 +567,20 @@ def create_app(config: Config | None = None) -> FastAPI:
 
     @app.get("/api/chat")
     def chat_list(a: Auth = Depends(auth)):
-        """The DM list from Instagram's JSON, cached; a stale list beats a 500."""
+        """The DM list from Instagram's JSON, cached; a stale list beats a 500.
+
+        The refresh window is twice the chat-sync interval, not 20 s: the relay
+        polls this route every 20 s, and a 20 s TTL meant one Instagram
+        round-trip per poll, for ever. `chat_sync` writes this cache, so on a
+        healthy install every request here is a SQLite read; the window only
+        matters when chat sync is switched off.
+        """
         cached = store.meta_json(conn, "ig_chat_list", {}) or {}
         rows = cached.get("rows")
         now = int(time.time())
         stale = False
-        if rows is None or now - int(cached.get("at") or 0) > 20:
+        fresh = max(120, 2 * int(cfg.chat_sync_interval or 0))
+        if rows is None or now - int(cached.get("at") or 0) > fresh:
             try:
                 with app.state.syncer.borrow() as provider:
                     rows = igd.Direct(provider, conn).threads()
@@ -811,6 +884,8 @@ def create_app(config: Config | None = None) -> FastAPI:
                     "pk": s["pk"], "idx": i,
                     "type": "video" if int(s["media_type"] or 1) == 2 else "photo",
                     "duration": None,
+                    # One heart per segment, and it shows whether that DM left.
+                    "reaction": s["reaction"],
                     # Each segment has its own upload time; the card's `when` is
                     # only the newest one, which is not what the glass shows.
                     "taken_at": s["taken_at"],

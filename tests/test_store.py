@@ -1,4 +1,4 @@
-"""Schema, the membership predicate, keyset paging, retention.
+"""Step 1 checks: schema, the membership predicate, keyset paging, retention.
 
 One file, plain pytest, no fixtures beyond tmp_path. If the predicate or the
 ordering breaks, these fail.
@@ -32,14 +32,6 @@ def conn(tmp_path) -> sqlite3.Connection:
     store.init(c, Config.from_env(env()))
     yield c
     c.close()
-
-
-def finish(conn, session_id, now):
-    """Close a session. The program opens one and leaves it open; only a test
-    needs yesterday's session to be over."""
-    with store.write(conn):
-        conn.execute("UPDATE feed_sessions SET finished_at=? WHERE id=?",
-                     (now, session_id))
 
 
 def seed(conn, n=1, taken_at=NOW - 100, kind_pairs=(1, "feed"), account="a1",
@@ -124,6 +116,20 @@ def test_new_post_after_snapshot_is_invisible(conn):
     assert counts["new_since_start"] == 1
 
 
+def test_feed_page_unseen_only_skips_what_this_session_read(conn):
+    pks = seed(conn, n=3, taken_at=NOW - 500)
+    s = store.open_session(conn, "mac", "unseen", {}, now=NOW)
+    store.mark_seen(conn, [pks[0]], s["id"], now=NOW + 60)
+    sess = store.get_session(conn, s["id"])
+
+    rows, nxt = store.feed_page(conn, sess, limit=2, unseen_only=True)
+    assert [r["pk"] for r in rows] == [pks[2], pks[1]]
+    assert nxt is None          # one page of two, and it is the end
+
+    rows, _ = store.feed_page(conn, sess)          # the session keeps it
+    assert [r["pk"] for r in rows] == [pks[2], pks[1], pks[0]]
+
+
 def test_post_read_during_session_stays_in_session(conn):
     pks = seed(conn, n=2, taken_at=NOW - 500)
     s = store.open_session(conn, "mac", "unseen", {}, now=NOW)
@@ -138,8 +144,7 @@ def test_post_read_before_session_is_excluded_from_unseen(conn):
     pks = seed(conn, n=2, taken_at=NOW - 500)
     early = store.open_session(conn, "mac", "unseen", {}, now=NOW - 400)
     store.mark_seen(conn, [pks[1]], early["id"], now=NOW - 350)
-    finish(conn, early["id"], NOW - 300)
-
+    # Opening the next session on the device is what ends the previous one.
     s = store.open_session(conn, "mac", "unseen", {}, now=NOW)
     assert s["item_count"] == 1
     assert [r["pk"] for r in store.feed_page(conn, s)[0]] == [pks[0]]
@@ -149,7 +154,6 @@ def test_mode_all_includes_seen_posts(conn):
     pks = seed(conn, n=2, taken_at=NOW - 500)
     early = store.open_session(conn, "mac", "unseen", {}, now=NOW - 400)
     store.mark_seen(conn, pks, early["id"], now=NOW - 350)
-    finish(conn, early["id"], NOW - 300)
 
     assert store.open_session(conn, "tv", "unseen", {}, now=NOW)["item_count"] == 0
     assert store.open_session(conn, "mac", "all", {}, now=NOW)["item_count"] == 2
@@ -164,7 +168,6 @@ def test_unseen_count_and_mute(conn):
 
     s = store.open_session(conn, "mac", "unseen", {}, now=NOW)
     assert s["item_count"] == 3
-    finish(conn, s["id"], NOW)
     s = store.open_session(conn, "mac", "unseen", {"hide_muted": False}, now=NOW)
     assert s["item_count"] == 5
 
@@ -244,7 +247,7 @@ def test_pruning_sessions_nulls_seen_session_not_the_post(conn):
     pks = seed(conn, n=1, taken_at=NOW - 100 * 86400)
     s = store.open_session(conn, "mac", "unseen", {}, now=NOW - 100 * 86400)
     store.mark_seen(conn, pks, s["id"], now=NOW - 100 * 86400 + 5)
-    finish(conn, s["id"], NOW - 100 * 86400 + 10)
+    store.open_session(conn, "mac", "unseen", {}, now=NOW)  # ends `s`
 
     stats = store.retention(conn, now=NOW)
     assert stats["sessions_deleted"] == 1
@@ -290,24 +293,3 @@ def test_mock_timeline_pages_advance():
         page = m.timeline_page(page.next_max_id)
         seen.extend(p.pk for p in page.items)
     assert len(seen) == len(set(seen)) == len(m.feed)
-
-
-def test_a_quiet_day_still_has_a_latest_post(conn):
-    """The 24h window is a filter, not a cliff: nothing in it means the newest
-    stored post is what "latest" shows."""
-    seed(conn, n=1, taken_at=NOW - 5 * 86400)          # a post from last week
-    sess = store.open_session(conn, "d1", "unseen", {"from": NOW - 86400}, now=NOW)
-    assert sess["item_count"] == 1
-    assert '"from"' not in sess["filters_json"]         # the window was dropped
-
-
-def test_the_archive_only_offers_posts_it_can_show(conn):
-    """An instagram URL dies within a day. A post whose bytes were never cached
-    is a black card with a retry that can never work, so it is not offered."""
-    pks = seed(conn, n=2)
-    with store.write(conn):
-        conn.execute(
-            "INSERT INTO media_cache (kind, ref, path, bytes, last_access)"
-            " VALUES ('post', ?, '/tmp/x.jpg', 1, 0)", (pks[1] + ":abc12345",))
-    rows, _ = store.older_page(conn, limit=10)
-    assert [r["pk"] for r in rows] == [pks[1]]

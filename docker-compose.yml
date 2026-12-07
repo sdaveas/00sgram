@@ -1,20 +1,35 @@
+# 00sgram on the Pi 5. The app and its Telegram relay, nothing else: the
+# browser lives inside the web container (Xvfb + Chromium), and the relay is a
+# client of /api/chat* that keeps its own SQLite.
+name: 00sgram
+
 services:
   web:
-    build: .
     image: 00sgram:local
     restart: unless-stopped
     env_file: .env
     environment:
-      # The Telegram relay is now a separate service (`tg-ig-relayer`, its own
-      # repo) and reads these from the shared .env. Blanking them here stops
-      # this process from long-polling Telegram as well.
+      # The relay is a separate service now: a second getUpdates poller would
+      # steal Telegram updates from it, and the in-process relay is gone.
       TELEGRAM_TOKEN: ""
       TELEGRAM_RELAY_CHAT: ""
     ports:
-      - "8091:8080"
+      # 8091 is taken by tg-wa-relayer on this host (bound to 127.0.0.1, so
+      # Docker cannot share the port). 8092 is 00sgram's address on the LAN.
+      - "8092:8080"
     volumes:
-      # The volume source, not the in-container path: a Mac can put it under
-      # ./data without editing this file, and the Pi keeps its default.
-      - ${DATA_HOME:-/srv/00sgram/data}:/data
-    # One process. SQLite lives on the same volume, no host networking, and the
-    # app is on the same LAN as Home Assistant without touching it.
+      - /home/br3/00sgram/data:/data
+    # One Chromium is the budget: ~600-900 MB with a page open. A cap turns a
+    # runaway renderer into a restart instead of a starved host.
+    mem_limit: 2g
+    shm_size: 256m
+
+  relay:
+    image: 00sgram-tg-ig-relay:local
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      API_URL: http://web:8080
+    volumes:
+      - /home/br3/00sgram/relay:/data
+    depends_on: [web]

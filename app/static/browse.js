@@ -28,6 +28,24 @@ const VIEW_MS = 1000;
 // not cost the deck: the remembered post is handed to the same `around_pk` path
 // a link bubble uses, so it comes back even though it is already seen.
 const RESUME_KEY = "00sgram.at";
+// Which layout the reader left the deck in. The deck is the same cards either
+// way, so this is a preference, not state: a reload or a trip to the inbox comes
+// back to the grid they chose.
+const GRID_KEY = "00sgram.grid";
+
+function gridPref() {
+  try {
+    return typeof localStorage !== "undefined"
+      && localStorage.getItem(GRID_KEY) === "1";
+  } catch { return false; }
+}
+
+function rememberGrid(open) {
+  try {
+    if (typeof localStorage !== "undefined")
+      localStorage.setItem(GRID_KEY, open ? "1" : "0");
+  } catch { /* a full or blocked store is not a reason to lose the deck */ }
+}
 
 function resumePk() {
   try {
@@ -48,6 +66,18 @@ const svg = inner => `<svg width="16" height="16" viewBox="0 0 16 16"
   aria-hidden="true">${inner}</svg>`;
 const G_PLAY = svg('<path d="M4 2.5v11l9.5-5.5z" fill="currentColor"/>');
 const G_PAUSE = svg('<path d="M4 2.5h3v11H4zM9 2.5h3v11H9z" fill="currentColor"/>');
+// The mode control: one card, or the same glass split into the grid. The split
+// lines are drawn from GRID below, so a new shape needs no icon edit.
+const CARD_ICON = svg('<rect x="2" y="3" width="12" height="10" rx="1.5"'
+  + ' fill="none" stroke="currentColor" stroke-width="1.2"/>');
+// The heart is the one control whose glyph is also its state: hollow unseen,
+// filled red when Instagram says ours.
+const HEART_PATH = "M8 13.4C4.2 10.6 2 8.5 2 6.2 2 4.5 3.3 3.1 5 3.1"
+  + "c1.2 0 2.3.7 3 1.7.7-1 1.8-1.7 3-1.7 1.7 0 3 1.4 3 3.1"
+  + " 0 2.3-2.2 4.4-6 7.2z";
+const G_HEART = svg(`<path d="${HEART_PATH}" fill="none" stroke="currentColor"`
+  + ' stroke-width="1.2"/>');
+const G_HEART_ON = svg(`<path d="${HEART_PATH}" fill="currentColor"/>`);
 const G_SOUND = svg('<path d="M2.5 6h2.4L8.5 3v10L4.9 10H2.5z" fill="currentColor"/>'
   + '<path d="M10.8 5.4a3.6 3.6 0 0 1 0 5.2" fill="none" stroke="currentColor"'
   + ' stroke-width="1.2"/>');
@@ -127,6 +157,26 @@ function linksInner(it, k) {
 function linksHTML(it, k) {
   return `<button type="button" class="blinks" data-act="links">${
     linksInner(it, k)}</button>`;
+}
+
+// A story's heart is a DM to the author, so it fills once and never empties:
+// there is no un-react. One emoji is the whole vocabulary (the owner's ask).
+const STORY_HEART = "❤️";
+
+function storyHeartHTML(pic) {
+  const on = !!(pic && pic.reaction);
+  return `<button type="button" class="blike is-overlay${on ? " is-liked" : ""}"
+    data-act="story-like" data-pk="${esc(pic?.pk || "")}"
+    aria-pressed="${on}" aria-label="${esc(STR.like)}"
+    title="${esc(STR.like)}">${on ? G_HEART_ON : G_HEART}</button>`;
+}
+
+function likeHTML(it) {
+  const on = !!it.liked;
+  return `<button type="button" class="blike${on ? " is-liked" : ""}"
+    data-act="like" data-pk="${esc(it.pk)}" aria-pressed="${on}"
+    aria-label="${esc(STR.like)}"
+    title="${esc(STR.like)}">${on ? G_HEART_ON : G_HEART}</button>`;
 }
 
 // The sheet's rows: every attachment, in the order the author put them, with
@@ -242,13 +292,16 @@ export async function browse(el, at = null) {
   const stage = root.querySelector(".bstage");
   const height = () => stage.clientHeight || 1;
 
-  // The grid: a second way to read the same array, never a second stream. Its
-  // projection is a function of `S.items` (below), so an older batch or a
-  // dropped story card can never leave a stored list out of date.
-  const SLOTS = 4;
+  // The grid: the same cards as the deck, N×M at a time, never a second
+  // stream. Its projection is a function of `S.items` (below), so an older
+  // batch or a dropped story card can never leave a stored list out of date.
+  // Geometry lives here and nowhere else: pages, shells and the CSS all read
+  // it, so another shape is this constant plus nothing.
+  const GRID = { cols: 2, rows: 2 };
+  const SLOTS = GRID.cols * GRID.rows;
   const G = { open: false, root: null, pages: [], p: 0, top: [], quiet: null,
-    timer: null };
-  const postList = () => S.items.filter(it => it.kind !== "story");
+    timer: null, filling: false };
+  const gridItems = () => S.items;
 
   // ------------------------------------------------------------- painting
 
@@ -281,7 +334,10 @@ export async function browse(el, at = null) {
            ${story ? "" : `<p class="bheard" aria-live="polite"></p>`}`
         : `<img class="bmedia" src="${esc(pic.full)}" alt="${esc(who)}"
              loading="lazy" draggable="false"${bg}>`;
-    return `<div class="bpic" data-i="${k}">${media}</div>`;
+    // A story has one heart per segment, on the segment it belongs to: swipe
+    // and the heart that shows is that picture's, not the card's.
+    const heart = story && pic?.pk ? storyHeartHTML(pic) : "";
+    return `<div class="bpic" data-i="${k}">${media}${heart}</div>`;
   }
 
   function bodyHTML(it, idx) {
@@ -298,7 +354,8 @@ export async function browse(el, at = null) {
       <div class="bmeta">
         <p class="bwho">${face
           ? `<img class="bavatar" src="${esc(face)}" alt="">` : ""}<span
-          class="bwho-name">${esc(who)}</span>${linksHTML(it, 0)}</p>
+          class="bwho-name">${esc(who)}</span>${linksHTML(it, 0)}${
+          story ? "" : likeHTML(it)}</p>
         <p class="bwhen">${story || !feedPosts() ? "" : `<span class="bcount"
           role="status">${esc(STR.of(postOrdinal(idx), feedPosts(idx)))}</span> · `}${
           n > 1 ? `<span data-when>${esc(picWhen(it, 0))}</span>`
@@ -307,6 +364,7 @@ export async function browse(el, at = null) {
               picKind(it, 0)))}</span>` : ""}</p>
         ${marksHTML(0, n)}
         ${caption ? `<p class="bcap">${captionHTML(caption)}</p>` : ""}
+        <p class="bnote" role="status"></p>
       </div>`;
   }
 
@@ -409,13 +467,18 @@ export async function browse(el, at = null) {
 
   // Appending never rebuilds what is already on the glass: the card a person is
   // looking at must not restart its film because the next page arrived.
-  function appendItems(list) {
+  function appendItems(list, paint = true) {
     for (const it of list) {
       const node = slideNode(it, S.nodes.length);
       stage.insertBefore(node, S.tailNode);
       S.nodes.push(node);
     }
     paintTail();
+    // Stories land after the first paint; a grid already on the glass has to
+    // grow its page count to hold them. A fill repaints once at the end
+    // instead of per batch: a page that changes under the thumb is exactly
+    // what "popping one card at a time" looked like.
+    if (G.open && paint) refreshGrid();
   }
 
   // One picture per snap point inside the card, so the album index is read the
@@ -591,6 +654,10 @@ export async function browse(el, at = null) {
     // The links control is re-drawn when the album moves, so the press is caught
     // on the card rather than on a button that no longer exists.
     node.addEventListener("click", e => {
+      const like = e.target?.closest?.('[data-act="like"]');
+      if (like) { toggleLike(like, it); return; }
+      const heart = e.target?.closest?.('[data-act="story-like"]');
+      if (heart) { likeStory(heart); return; }
       if (!e.target?.closest?.('[data-act="links"]')) return;
       openLinks(it, picIndex(node));
     });
@@ -757,6 +824,74 @@ export async function browse(el, at = null) {
     }
   }
 
+  // One tap, one write. The heart flips before the answer because a feed's
+  // heart that waits on a scrape does not feel like a button; a refusal puts
+  // it back and says why under the name. The server owns the truth: the row
+  // it returns is the one the next mount will show.
+  async function toggleLike(btn, it) {
+    if (btn.disabled) return;
+    const want = !it.liked;
+    // The same post can be on the glass twice — its card and its tile — and
+    // both hearts are the same fact, so both are painted.
+    const paint = on => {
+      it.liked = on;
+      for (const b of root.querySelectorAll(
+        `[data-act="like"][data-pk="${CSS.escape(it.pk)}"]`)) {
+        b.classList.toggle("is-liked", on);
+        b.setAttribute("aria-pressed", String(on));
+        b.innerHTML = on ? G_HEART_ON : G_HEART;
+      }
+    };
+    const note = btn.closest(".bmeta")?.querySelector(".bnote");
+    paint(want);
+    btn.disabled = true;
+    try {
+      await H.api(`/api/posts/${encodeURIComponent(it.pk)}/like`,
+                  { method: want ? "POST" : "DELETE" });
+    } catch {
+      paint(!want);
+      if (note) {
+        note.textContent = STR.likeFailed;
+        setTimeout(() => {
+          if (note.textContent === STR.likeFailed) note.textContent = "";
+        }, 4000);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  // One heart, one DM, no un-react. The segment's own `reaction` is the state;
+  // the vote is claimed server-side, so a double tap cannot send twice.
+  async function likeStory(btn) {
+    const pk = btn.dataset.pk;
+    if (!pk || btn.disabled || btn.classList.contains("is-liked")) return;
+    const note = btn.closest(".bslide")?.querySelector(".bnote");
+    const paint = on => {
+      btn.classList.toggle("is-liked", on);
+      btn.setAttribute("aria-pressed", String(on));
+      btn.innerHTML = on ? G_HEART_ON : G_HEART;
+    };
+    paint(true);
+    btn.disabled = true;
+    try {
+      await H.api(`/api/stories/${encodeURIComponent(pk)}/react`,
+                  { method: "POST", body: { emoji: STORY_HEART } });
+      // `sent: false` means it was already reacted to: still filled, and the
+      // server's stored emoji is the one that went out.
+    } catch {
+      paint(false);
+      if (note) {
+        note.textContent = STR.likeFailed;
+        setTimeout(() => {
+          if (note.textContent === STR.likeFailed) note.textContent = "";
+        }, 4000);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   // --------------------------------------------------------------- data
 
   // O(n²) over one session's snapshot, which is tens of posts.
@@ -783,7 +918,12 @@ export async function browse(el, at = null) {
       // ones only the local set knows about, because the POST lags by 2s.
       while (S.unseen.more && empty < MAX_EMPTY) {
         const p = new URLSearchParams({
-          session: String(H.state.session.id), limit: String(PAGE) });
+          session: String(H.state.session.id), limit: String(PAGE),
+          // The deck walks the unread run. Without this the server hands back
+          // posts this session already read (it keeps them for the bulletin),
+          // so reaching the end meant ten pages of nothing before the tail
+          // could say "done".
+          hide_seen: "1" });
         if (S.unseen.cursor) p.set("cursor", S.unseen.cursor);
         const body = await H.api(`/api/feed?${p}`);
         if (S.closed) return;
@@ -843,13 +983,13 @@ export async function browse(el, at = null) {
 
   // The next page arrives where the reader is, not on a press: scrolling into
   // the tail is the press.
-  function loadUnseen() {
+  function loadUnseen(repaint = true) {
     const from = S.items.length;
     return fetchUnseen().then(() => {
       if (S.closed) return;
-      if (S.items.length > from) appendItems(S.items.slice(from));
+      if (S.items.length > from) appendItems(S.items.slice(from), repaint);
       paintTail();
-      refreshGrid();
+      if (repaint && G.open) refreshGrid();
     });
   }
 
@@ -950,6 +1090,8 @@ export async function browse(el, at = null) {
       stage.scrollTop = Math.max(0, idx - 1) * height();
       S.i = Math.max(0, idx - 1);
     }
+    // A card left the array: the page model shrinks by one tile.
+    if (G.open) refreshGrid();
     activate();
   }
 
@@ -959,6 +1101,7 @@ export async function browse(el, at = null) {
     it.resources = segs.map((s, k) => ({
       pk: s.pk, idx: k, type: s.media_type === 2 ? "video" : "photo",
       duration: null,
+      reaction: s.reaction || null,
       taken_at: s.taken_at,
       // The stickers ride with the segment: one picture, one set of tags.
       links: s.links || [],
@@ -968,6 +1111,9 @@ export async function browse(el, at = null) {
       thumb: s.thumb || `/api/media/story/${s.pk}?thumb=1`,
     }));
     rerender(it);
+    // The deck node is hidden under the grid; the tile that asked for this is
+    // the one that has to change.
+    if (G.open) paintAround(G.p);
   }
 
   async function loadStory(it, force = false) {
@@ -1006,7 +1152,10 @@ export async function browse(el, at = null) {
       applyStory(it, segs);
     } catch {
       st.state = "failed";
-      if (!S.closed) rerender(it);
+      if (!S.closed) {
+        rerender(it);
+        if (G.open) paintAround(G.p);
+      }
     }
   }
 
@@ -1053,42 +1202,58 @@ export async function browse(el, at = null) {
 
   // ------------------------------------------------------------- the grid
 
-  // Pages of four posts plus the tail: the `+1` is what makes the "older"
-  // control exist at exactly four, exactly eight, and every size in between.
+  // Pages of SLOTS cards plus the tail: the `+1` is what makes the "older"
+  // control exist at exactly one page, two pages, and every size in between.
   const pageCount = () =>
-    Math.max(1, Math.ceil((postList().length + 1) / SLOTS));
+    Math.max(1, Math.ceil((gridItems().length + 1) / SLOTS));
 
-  // R2 amended: the page that *contains* the card on the glass. A story card or
-  // the tail is not a tile, so the nearest post above it is the entry.
-  function entryPost() {
-    const at = S.items[S.i];
-    if (at && at.kind !== "story") return at;
-    for (let k = Math.min(S.i, S.items.length) - 1; k >= 0; k--)
-      if (S.items[k].kind !== "story") return S.items[k];
-    return postList()[0] || null;
-  }
-
+  // The page that *contains* the card on the glass — story or post. The tail
+  // is not a tile, so landing on it shows the page of the last card.
   const entryPage = () => {
-    const i = postList().indexOf(entryPost());
+    const i = Math.min(S.i, S.items.length - 1);
     return i < 0 ? 0 : Math.floor(i / SLOTS);
   };
+
+  // A story tile whose segments are not stored yet: the same card the deck
+  // draws, in a quarter. Reaching the page is what fetches it (see `reachPage`),
+  // exactly as reaching the card fetches it in the deck, so the sentence is
+  // only on screen while the fetch runs.
+  function storySlotHTML(it) {
+    const who = it.account?.username || it.account?.pk || "";
+    const face = it.account?.pic
+      ? `<img class="bavatar" src="${esc(it.account.pic)}" alt="">` : "";
+    const failed = S.stories[it.account_pk]?.state === "failed";
+    const count = it.count ? ` · ${STR.storyCount(it.count)}` : "";
+    const label = `${who}${count}`;
+    return `<div class="bslot is-story" role="button" tabindex="0"
+      data-pk="${esc(it.pk)}" aria-label="${esc(label)}"
+      ><div class="bslot-pics"><div class="bslot-pic"><div class="bhold">
+        ${failed
+          ? `<p class="bfail">${esc(STR.storyFailed)}</p>`
+          : `<p class="bdone">${esc(STR.storyLoading)}</p>`}
+      </div></div></div>
+      <p class="bslot-who">${face}<span>${esc(label)}</span></p></div>`;
+  }
 
   // A tile is a still, never a player: four films would mean four decoders and
   // a mute arbiter. Nothing in the grid can call `play()`.
   function slotHTML(it) {
+    if (it.kind === "story" && it.pending) return storySlotHTML(it);
     const who = it.account?.username || it.account?.pk || "";
     const face = it.account?.pic
       ? `<img class="bavatar" src="${esc(it.account.pic)}" alt="">` : "";
     const res = pics(it);
     const cells = (res.length ? res : [null]).map(p => {
-      // A film's `thumb` is the video file when it has no poster (`size=t`
-      // falls back to `src_url` server-side), so an <img> there would download
-      // the film itself to paint one cell. Only a real still gets a picture.
-      const still = p && (p.type === "video" ? (p.poster ? p.thumb : "")
-        : (p.thumb || p.full));
+      // A post's video only has a still when Instagram sent a real poster
+      // (`size=t` otherwise falls back to the film itself, which an <img>
+      // cannot paint). A story segment's `thumb` is always the still route
+      // (`?thumb=1`), so a story film is a picture here.
+      const still = p && (p.type === "video" && it.kind !== "story"
+        ? (p.poster ? p.thumb : "") : (p.thumb || p.full));
+      const heart = it.kind === "story" && p?.pk ? storyHeartHTML(p) : "";
       return still
         ? `<div class="bslot-pic"><img class="bmedia" src="${esc(still)}"
-             alt="" loading="lazy" draggable="false"></div>`
+             alt="" loading="lazy" draggable="false">${heart}</div>`
         : `<div class="bslot-pic"><p class="bfail">${esc(STR.imgFailed)}</p></div>`;
     }).join("");
     // Four posts by one account must not read the same: the name is the account,
@@ -1105,6 +1270,7 @@ export async function browse(el, at = null) {
     return `<div class="bslot" role="button" tabindex="0" data-pk="${esc(it.pk)}"
       aria-label="${esc(label)}"
       ><div class="bslot-pics">${cells}</div>${marks}
+      ${it.kind === "story" ? "" : likeHTML(it)}
       <p class="bslot-who">${face}<span>${esc(who)}</span></p></div>`;
   }
 
@@ -1147,15 +1313,20 @@ export async function browse(el, at = null) {
   function paintPage(p) {
     const node = G.pages[p];
     if (!node) return;
-    const posts = postList();
-    const four = posts.slice(p * SLOTS, p * SLOTS + SLOTS);
+    const four = gridItems().slice(p * SLOTS, p * SLOTS + SLOTS);
     const tail = p === pageCount() - 1 && four.length < SLOTS;
     // The tail's state is part of what it draws: a batch that changed nothing
     // still changes "loading" into "nothing older is stored".
     const state = S.unseen.failed ? "fail" : S.unseen.more ? "load"
       : S.older.failed ? "err" : S.older.fetched
         ? (S.older.next_cursor ? "more" : "end") : "fresh";
-    const key = four.map(it => it.pk).join(" ") + (tail ? ` +tail:${state}` : "");
+    // The key is everything a tile draws, not only which posts the page holds:
+    // a story that arrived pending, or one whose fetch just failed, changes its
+    // tile without changing the pk list. With pks alone the page memoised the
+    // loading sentence and never repainted it.
+    const key = four.map(it => it.kind === "story"
+      ? `${it.pk}:${it.pending ? "p" : `r${it.resources?.length || 0}`}:${S.stories[it.account_pk]?.state || ""}`
+      : it.pk).join(" ") + (tail ? ` +tail:${state}` : "");
     if (node.dataset.pks === key) return;
     // A repaint recreates every tile, and a tile's album is the reader's own
     // state: carry each strip's position across by pk, or a batch arriving under
@@ -1217,18 +1388,48 @@ export async function browse(el, at = null) {
     else if (e.key === "End") goPage(last);
   }
 
+  // The deck fetches a pending story when its card is reached. A settled page
+  // is the grid's glass, so that page's pending stories are fetched here — and
+  // only here: `paintAround` paints the neighbours too, and painting is not
+  // reaching.
+  function reachPage(p) {
+    for (const it of gridItems().slice(p * SLOTS, p * SLOTS + SLOTS))
+      if (it.kind === "story" && it.pending) loadStory(it);
+  }
+
   // The page index is the whole of this phase's grid state: what is marked seen
   // (P5) and what is opened (P3) both hang off it.
   function settlePage() {
     const p = pageIndex();
     G.p = p;
-    G.top = postList().slice(p * SLOTS, p * SLOTS + SLOTS).map(it => it.pk);
+    G.top = gridItems().slice(p * SLOTS, p * SLOTS + SLOTS).map(it => it.pk);
     paintAround(p);
+    reachPage(p);
     // `activate`/`prefetch` are gated while the grid is up, so the tail's
     // loading sentence would never finish on its own. Here the settle is the
     // press, exactly as scrolling into the tail is the press in the deck.
-    if (p >= pageCount() - 3 && S.unseen.more && !S.unseen.busy) loadUnseen();
+    if (p >= pageCount() - 3 && S.unseen.more && !S.unseen.busy) fillGrid();
     armDwell();
+  }
+
+  // One settle, one repaint: fill two pages of runway before the grid shows
+  // anything, because a batch per repaint made the tail pop a card at a time
+  // while the reader sat on a page that kept changing under the thumb.
+  // Bounded, and a batch that adds nothing ends the fill.
+  async function fillGrid() {
+    if (G.filling) return;
+    G.filling = true;
+    try {
+      for (let i = 0; i < 4 && !S.closed && G.open; i++) {
+        if (!S.unseen.more || pageCount() - 1 - pageIndex() >= 2) break;
+        const before = S.items.length;
+        await loadUnseen(false);
+        if (S.items.length === before) break;
+      }
+    } finally {
+      G.filling = false;
+      if (G.open) refreshGrid();
+    }
   }
 
   // R9/R10: four posts count only if their page is still on the glass a moment
@@ -1241,9 +1442,11 @@ export async function browse(el, at = null) {
       G.timer = null;
       if (!G.open || G.p !== pageIndex()) return;   // R10: not the page any more
       const p = G.p;
-      const four = postList().slice(p * SLOTS, p * SLOTS + SLOTS);
+      const four = gridItems().slice(p * SLOTS, p * SLOTS + SLOTS);
       for (const it of four) {
-        if (it.seen) continue;     // already counted: one queue entry per post
+        // A story is watched, not glanced at: the deck marks its current
+        // segment after a dwell, and a quarter-sized tile is not a watch.
+        if (it.kind === "story" || it.seen) continue;
         it.seen = true;
         H.markSeenLocally(it.pk);
       }
@@ -1267,12 +1470,25 @@ export async function browse(el, at = null) {
     settlePage();
   }
 
-  // The label is the current mode; the accessible name is the action.
+  function gridIcon() {
+    const [x, y, w, h] = [2, 3, 12, 10];
+    let inner = `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="1.5"
+      fill="none" stroke="currentColor" stroke-width="1.2"/>`;
+    for (let c = 1; c < GRID.cols; c++)
+      inner += `<path d="M${x + (w * c) / GRID.cols} ${y}v${h}"
+        fill="none" stroke="currentColor" stroke-width="1.2"/>`;
+    for (let r = 1; r < GRID.rows; r++)
+      inner += `<path d="M${x} ${y + (h * r) / GRID.rows}h${w}"
+        fill="none" stroke="currentColor" stroke-width="1.2"/>`;
+    return svg(inner);
+  }
+
+  // The icon is the current mode; the accessible name is the action.
   function zoomLabel() {
     const b = root.querySelector("[data-act=zoom]");
     if (!b) return;
     const open = G.open;
-    b.textContent = open ? "2×" : "1×";
+    b.innerHTML = open ? gridIcon() : CARD_ICON;
     const act = open ? STR.gridClose : STR.gridOpen;
     b.setAttribute("aria-label", act);
     b.setAttribute("title", act);
@@ -1283,6 +1499,15 @@ export async function browse(el, at = null) {
   function onGridTap(e) {
     // The click that ends a drag is not a request to open the post.
     if (G.dragged && performance.now() - G.dragged < 400) return;
+    // The heart is its own control: a tap on it is not a tap on the tile.
+    const heart = e.target.closest?.('[data-act="story-like"]');
+    if (heart) { likeStory(heart); return; }
+    const like = e.target.closest?.('[data-act="like"]');
+    if (like) {
+      const it = S.items.find(x => x.pk === like.dataset.pk);
+      if (it) toggleLike(like, it);
+      return;
+    }
     const slot = e.target.closest?.(".bslot[data-pk]");
     if (slot) closeGrid(slot.dataset.pk);
   }
@@ -1323,6 +1548,8 @@ export async function browse(el, at = null) {
   }
 
   function onGridTapKey(e) {
+    // A real button under the tile (the heart) handles its own Enter/Space.
+    if (e.target.closest?.("button")) return;
     const slot = e.target.closest?.(".bslot[data-pk]");
     if (!slot || (e.key !== "Enter" && e.key !== " ")) return;
     e.preventDefault();
@@ -1331,6 +1558,7 @@ export async function browse(el, at = null) {
 
   function openGrid() {
     if (G.open) return;
+    rememberGrid(true);
     // The film on the glass pauses in place. `setPlaying(null)` is where
     // `currentTime = 0` lives, so it is not the grid's pause button.
     const v = currentVideo(S.nodes[S.i]);
@@ -1341,9 +1569,12 @@ export async function browse(el, at = null) {
     }
     clearTimeout(S.storyTimer);
     G.p = entryPage();
-    G.top = postList().slice(G.p * SLOTS, G.p * SLOTS + SLOTS).map(it => it.pk);
+    G.top = gridItems().slice(G.p * SLOTS, G.p * SLOTS + SLOTS).map(it => it.pk);
     G.root = document.createElement("div");
     G.root.className = "bgrid";
+    // The page's CSS grid reads the same shape the page maths uses.
+    G.root.style.setProperty("--bcols", GRID.cols);
+    G.root.style.setProperty("--brows", GRID.rows);
     G.root.tabIndex = -1;
     G.root.setAttribute("role", "group");
     G.root.setAttribute("aria-label", STR.grid);
@@ -1363,13 +1594,16 @@ export async function browse(el, at = null) {
     G.root.focus();
     // Opening the grid is a settle: the page is on the glass now, and the dwell
     // has to be armed here or the first page never counts.
+    reachPage(G.p);
     armDwell();
   }
 
   // A named post wins (P3's click-to-open); otherwise the page's own top-left
   // is the card to come back to, because that is the page that was on the glass.
-  function closeGrid(pk = null) {
+  function closeGrid(pk = null, keepPref = false) {
     if (!G.open) return false;
+    // Leaving the mode is a choice (button or tile); unmounting is not.
+    if (!keepPref) rememberGrid(false);
     const want = pk || G.top?.[0] || null;
     const back = want ? S.items.find(it => it.pk === want) : null;
     G.open = false;
@@ -1411,14 +1645,16 @@ export async function browse(el, at = null) {
   function refreshGrid() {
     if (!G.open) return;
     const at = G.p;
-    // A batch only ever appends to the deck, so the page count only grows: add
-    // the missing shells and leave every existing page alone. Rebuilding them
-    // threw away each tile's album and its scrolled position (R3, R7) — the
-    // batch lands while the reader is looking at the page.
+    // A batch appends to the deck; a dropped story removes one card. Add or
+    // drop shells to match, and leave every surviving page alone. Rebuilding
+    // them threw away each tile's album and its scrolled position (R3, R7) —
+    // the change lands while the reader is looking at the page.
     while (G.pages.length < pageCount()) shell();
+    while (G.pages.length > pageCount()) G.pages.pop()?.remove();
     G.p = Math.min(at, pageCount() - 1);
     paintAround(G.p);
     G.root.scrollTop = G.p * G.root.clientHeight;
+    reachPage(G.p);
     armDwell();
   }
 
@@ -1739,8 +1975,9 @@ export async function browse(el, at = null) {
     stage.removeEventListener("scrollend", onSettle, true);
     stage.removeEventListener("scroll", onScroll, true);
     // `S.closed` is already true, so the grid comes down without starting a film
-    // on a deck that is removed on the next line.
-    closeGrid();
+    // on a deck that is removed on the next line. The layout preference outlives
+    // the mount, so this close must not write it.
+    closeGrid(null, true);
     root.remove();
   }
 
@@ -1765,5 +2002,9 @@ export async function browse(el, at = null) {
 
   root.focus?.();
   await mount();
+  // Come back in the layout they left. Mount has painted the deck and armed its
+  // own settle; opening the grid is the same press the button makes. A mount
+  // that was left behind mid-flight has nothing to reopen.
+  if (!S.closed && gridPref()) openGrid();
   return cleanup;
 }

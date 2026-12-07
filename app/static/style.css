@@ -218,7 +218,10 @@ html.mode-browse body { overflow: hidden; }
    seven has an offset before its tiles do. */
 .bpage {
   height: 100%; scroll-snap-align: start; scroll-snap-stop: always;
-  display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr;
+  display: grid;
+  /* The shape is set by browse.js (GRID), so an N×M grid needs no CSS edit. */
+  grid-template-columns: repeat(var(--bcols, 2), 1fr);
+  grid-template-rows: repeat(var(--brows, 2), 1fr);
   gap: 2px; box-sizing: border-box; padding: 2px;
 }
 /* The tail is one cell, auto-placed after the last post — never a span. A span
@@ -232,9 +235,17 @@ html.mode-browse body { overflow: hidden; }
 /* One tile: its pictures on their own strip, the name under them — the same
    shape as the card, small enough that four fit without a scroll. */
 .bslot {
+  position: relative;
   min-width: 0; min-height: 0; overflow: hidden;
   display: grid; grid-template-rows: minmax(0, 1fr) auto;
   background: #000;
+}
+/* The heart rides the picture's corner in the grid: the name row is one line
+   and a 44px control there would shrink every tile. */
+.bslot > .blike {
+  position: absolute; top: 2px; right: 2px; z-index: 1;
+  border-radius: 50%; background: rgba(0, 0, 0, .55);
+  border-color: rgba(255, 255, 255, .25);
 }
 /* One strip per tile, the same sideways snap axis as the card's album: a drag
    on a tile moves that tile only, because it is a scroller of its own. */
@@ -335,11 +346,12 @@ html.mode-browse body { overflow: hidden; }
   top: calc(env(safe-area-inset-top, 0px) + 8px); right: 8px; }
 .bchrome button { height: 44px; min-height: 44px; padding: 0 12px;
   font-size: 13px; }
-/* The mode is a wordless label, so it is measured in characters: the three
-   Greek chrome labels beside it are wide, and 44px keeps the row on a 320px
-   glass. `.bchrome` is named so the row's own padding rule does not win. */
-.bchrome .bzoom { min-width: 44px; padding: 0 8px;
-  font-variant-numeric: tabular-nums; }
+/* The mode is a glyph, not a word: one card, or the same glass split N×M. The
+   three Greek chrome labels beside it are wide, and 44px keeps the row on a
+   320px glass. `.bchrome` is named so the row's own padding rule does not win. */
+.bchrome .bzoom { min-width: 44px; padding: 0 8px; display: grid;
+  place-items: center; }
+.bchrome .bzoom svg { display: block; }
 
 /* The author's own attachments: tagged accounts, the place, the song. Read-only,
    and the only links in the deck — `--link` is navy, which is invisible here. */
@@ -354,6 +366,21 @@ html.mode-browse body { overflow: hidden; }
    is the row that must not change height, not the button. */
 .blinks:empty { visibility: hidden; }
 .blinks-n { color: #bdbdbd; }
+/* The heart rides the name row beside the links control: same 44px target, and
+   filling it is the whole answer to "did that land?" */
+.blike { flex: 0 0 44px; width: 44px; min-height: 44px; padding: 0;
+  display: grid; place-items: center; font-weight: normal; }
+.blike svg { display: block; }
+.blike.is-liked { color: #ff3b5c; }
+/* A story's heart rides its picture, top-left: top-right belongs to the deck's
+   chrome, and the bottom is the transport's. */
+.bpic, .bslot-pic { position: relative; }
+.blike.is-overlay { position: absolute; top: 6px; left: 6px; z-index: 2;
+  border-radius: 50%; background: rgba(0, 0, 0, .55);
+  border-color: rgba(255, 255, 255, .25); }
+/* A refusal under the name, where the heart is; an empty note takes no space. */
+.bnote { margin: 2px 0 0; font-size: 12px; color: #ffb4c0; }
+.bnote:empty { display: none; }
 
 /* The sheet that button opens. `<dialog>` is the platform's own modal, so this
    only says where it sits and what it looks like. */

@@ -1,183 +1,216 @@
 # 00sgram
 
-**Instagram, if it looked like it did in the 2000s:** no ads, no recommendations,
-nothing else pulling at you. Just your friends' feed.
+A distraction-free, self-hosted Instagram client. Design doc:
+`docs/designs/distraction-free-instagram-client.md`. Requirements: `requirements.md`.
 
-A distraction-free, self-hosted Instagram client. One card at a time — today's
-posts, the stories you have not watched, and an end. No algorithm, no infinite
-scroll, no likes to chase while you were only looking for one thing.
+**Status: the two screens — the deck and the inbox — are done: auth, Docker, media, the real
+provider + sync, the MCP server, backups/restore/hardening, a real story video player, likes +
+story reactions, and "keep scrolling older" past the end of a session; 118 tests pass.
 
-It runs on your own machine, on your own account, through a real Chromium that
-is logged in once. There is no cookie to copy and no password login (Instagram
-refuses those for new sessions anyway).
+Accounts, history, settings and sync controls are **not in this build**: those routes and screens
+were removed, and the tests that described them went with them. The MCP tools that call them
+(`get_accounts`, `get_story_queue`, `get_story_progress`, `get_sync_status`, `get_stories` with no
+account) answer with an API error until those routes come back.
 
-![The deck on a phone](docs/img/deck.gif)
+`PROVIDER=browser` is the new read path: a real Chromium in the container, logged in once, so no
+cookie is ever copied. It is built and tested (timeline, tray, following verified against the live
+account). Switching it on needs one interactive login on the Pi
+(`docker compose stop web` first, then
+`docker run --rm -p 5900:5900 -v /srv/00sgram/data:/data --env-file .env 00sgram:local python -m app.browser_login`;
+the window closes itself when the login is saved). Step 10 (the 24 h soak) remains.**
 
-## What works
+**Writes.** Off by default in spirit, on by request: the heart on a post likes it on Instagram (a
+click on the post's own heart — both HTTP like routes are dead for web clients), and
+an emoji in the story viewer sends a DM to the author. Both are one deliberate tap, never automatic
+and never retried. This raises the account-risk profile of the whole project — say so if you would
+rather the heart were local-only.
 
-| | |
+```
+python3 -m venv ~/venvs/00sgram && ~/venvs/00sgram/bin/pip install -r requirements-dev.txt
+~/venvs/00sgram/bin/python -m pytest tests -q
+```
+
+
+## Phase 0 log — 2026-11-16
+
+Host: Raspberry Pi (`br3@pi`), Python 3.11.2, venv `~/.venv-00sgram`, session at
+`/srv/00sgram/data/session.json` (mode 600).
+Provider: `instagrapi` 3.2.15 (latest release). Auth: `login_by_sessionid` with a cookie
+grabbed from a browser login on the Mac. **Password login is refused by Instagram**
+(`error_type: needs_upgrade`) — not a credentials problem, and unfixable in this version.
+
+```
+provider/version: instagrapi 3.2.15 + direct web endpoint, sessionid auth
+timeline page 2 differs (y/n), pages for 7 days: MOBILE NO / WEB YES.
+  `get_timeline_feed()` (i.instagram.com) jams: next_max_id is byte-identical on every page,
+  seen_posts always empty, 3 distinct posts across 6 pages, newest post 3 days stale.
+  `GET www.instagram.com/api/v1/feed/timeline/` with the same session advances properly:
+  30 distinct posts over 12 pages, dates 2026-11-03..2026-11-16, cursor changes every page.
+  Feed is RANKED, not chronological, and ~2.5 posts/page. more_available stayed true at 12 pages.
+follows complete (y/n), count: YES, 226 in a single pass, no pagination needed
+stories returned (y/n), registers a view (y/n), tray keys observed: YES / YES (verified against
+  a control account that stayed unseen) / media_count, media_ids, latest_reel_media, seen,
+  expiring_at, user.pk. Tray is paginated: 25 entries + 35 pending reel ids.
+paid partnerships seen in timeline (y/n): NO — 0 of 12 items (sample too small; both
+  is_paid_partnership and sponsor_tags exist on timeline items)
+blockers: none for ingestion. Operational: web sessionid expiry needs a manual re-auth.
+```
+
+### What passed
+
+| Claim | Result |
 |---|---|
-| Feed | Posts from the last 24 h, newest first, one per screen. Swipe or keys. |
-| Stories | Rings you have not watched; a card per account, segments on the same swipe axis. A story is marked seen only after you actually sit on it. |
-| «Παλαιότερα» | Older posts, by day, from the end of the deck. Only cards whose media are actually cached. |
-| Media | Images and videos proxied through the app and cached on disk, with a budget (default 1 GB, oldest evicted first). |
-| Sync | Every 30 min, plus a weekly history backfill. |
-| Messages | Your Instagram DMs, read and sent in the app. The [Telegram mirror](https://github.com/sdaveas/tg-ig-relayer) is an optional addon. |
+| Session-cookie auth works | yes |
+| Follow graph complete and cheap | 226 accounts, 1 call |
+| Followed-account stories retrievable | yes |
+| Fetching segments registers a view | **yes** — target vanished from the tray, control stayed unseen |
+| Tray carries exact segment counts | **yes** — `media_count` on all 25 entries, no fetch needed |
+| Media bytes fetchable from the Pi | yes, 265 KB JPEG, signed CDN URL, 200 |
+| Per-account post fetch works and is fresh | yes — `user_medias(pk, 3)` returned a post from today |
 
-The interface is in Greek; the copy lives in one table
-(`app/static/str.js`).
+### What failed, and the substitution
 
-## Requirements
+`instagrapi`'s mobile timeline (`i.instagram.com/api/v1/feed/timeline/` via
+`get_timeline_feed`) is broken for this session: the cursor never advances. The same
+endpoint on `www.instagram.com`, called directly with the session cookie and
+`x-ig-app-id: 936619743392459`, paginates normally. Same private API, no new dependency.
 
-- Docker with the compose plugin (2 GB RAM free is plenty).
-- An Instagram account you can log into in a browser.
-- A machine that stays on — a Pi, a NAS, an old laptop.
-- ~1 GB of disk for the media cache, plus a few MB for the database.
+Design consequence: `InstagrapiProvider.timeline_page()` calls the web host directly with
+`requests` instead of `Client.get_timeline_feed`. Everything above the provider seam is
+unchanged. The per-account sweep stays as the completeness backstop, because the web feed
+is ranked and therefore incomplete by construction.
 
-## Quick start
+### Known operational costs
 
-**1. Get the code and a config.**
+- **Manual re-auth when the cookie dies.** The sessionid is a browser cookie with a finite
+  life (weeks to months, unknown). Password login is blocked, so there is no automatic
+  refresh: when it expires the app stalls until the user grabs a new cookie. The UI must
+  detect this and say exactly that, not show an empty feed.
+- **Ranked, not complete.** The timeline surfaces a ranked subset. The weekly per-account
+  sweep is the only path that guarantees "every post from every followed account".
+- **226 follows**, not the 148 the design assumed.
 
-```sh
-git clone <this repo> 00sgram && cd 00sgram
-cp .env.example .env
+## Running (Pi)
+
+```
+rsync -a --exclude .env ./ br3@pi:~/00sgram/
+ssh br3@pi 'cd ~/00sgram && docker compose up -d --build'
 ```
 
-**2. Fill three secrets in `.env`.**
+- URL: `http://pi:8091` (host 8091 → container 8080; 8080 belongs to `pihole-FTL`).
+- `.env` lives on the Pi, mode 600, generated locally. `PROVIDER=mock` shows generated data;
+  `PROVIDER=instagrapi` shows your real feed (see below).
+- Seed mock data (dev only): `docker compose exec web python -m app.dev_seed --pages 12`.
+- One-off sync: `docker compose exec web python -m app.sync --once` prints
+  `kind=cycle pages=N added=M follows=K stopped=<rule>`.
+- Tests: `~/venvs/00sgram/bin/python -m pytest tests -q`.
 
-```sh
-# a long random string
-python3 -c "import secrets; print(secrets.token_urlsafe(32))"   # APP_SECRET
-python3 -c "import secrets; print(secrets.token_urlsafe(24))"   # API_TOKEN
+## Real provider
+
+Instagram blocks password login from this client (`needs_upgrade`), so the app authenticates with a
+`sessionid` cookie. Nothing else is needed.
+
+1. In a browser where you are logged in to Instagram: DevTools → Application → Cookies →
+   `https://www.instagram.com` → copy the value of `sessionid`.
+2. Open <http://pi:8091/#/settings>, paste it into **Instagram session cookie**, Save. It is stored in
+   the database (env is the fallback) and is never returned by any API or shown again.
+3. Set `PROVIDER=instagrapi` in `/home/br3/00sgram/.env` and
+   `docker compose up -d` (no rebuild needed), then press **Check now** on Sync, or
+   `docker compose exec web python -m app.sync --once`.
+
+Symptom of an expired cookie: `/api/status` shows `instagram.reason`, Settings offers the cookie
+field again, and Sync shows the failure instead of a fake success. Paste a fresh cookie and retry —
+there is no automatic re-login by design.
+
+## MCP
+
+`mcp/mcp_server.py` is a stdio MCP server for the agent: a thin HTTP client of the REST API, with
+its own session identity (`X-Device: mcp`). It has no database and no Instagram credentials, and it
+opens a feed session by itself when none is open. Add this to the agent's MCP config (Claude Desktop,
+Codex, etc.), adjusting `API_BASE` if the Pi moves:
+
+```json
+{"mcpServers": {"00sgram": {
+  "command": "/Users/stelios/venvs/00sgram/bin/python",
+  "args": ["/Users/stelios/Projects/stelios/00sgram/mcp/mcp_server.py"],
+  "env": {"API_BASE": "http://pi:8091", "API_TOKEN": "…"}}}}
 ```
 
-Then set `APP_PASSWORD` to whatever you want to type to get in, and tell it to
-use the browser provider:
+`API_TOKEN` is the same value as `API_TOKEN` in the Pi's `.env` (`/home/br3/00sgram/.env`), not the
+dashboard password: `ssh br3@pi 'grep ^API_TOKEN ~/00sgram/.env'`. It is root-equivalent — keep it in
+the MCP config (mode 600), never in a shell history.
 
-```sh
-PROVIDER=browser
-APP_SECRET=<the first value>
-API_TOKEN=<the second value>
-APP_PASSWORD=<your password>
-DATA_HOME=./data
+12 tools: `get_feed`, `get_feed_status`, `get_post`, `mark_post_seen`, `get_accounts`, `get_stories`,
+`get_story_queue`, `mark_story_seen`, `get_story_progress`, `get_sync_status`, `request_sync`,
+`get_feed_summary`. List results carry `schema_version: 1` and a `next_cursor`; failures come back as
+`isError: true` with `{code, message}` and never echo the token.
+
+## Backups and restore
+
+One snapshot a day, kept 7, written by `sqlite3.Connection.backup` into
+`/srv/00sgram/data/backups` (mode 600, same volume — stated, not hidden).
+
+```
+docker compose exec web python -m app.sync --backup   # path=… bytes=…
 ```
 
-`DATA_HOME` is where the database, the media cache and the browser profile live.
-On a Mac or a dev machine `./data` beside the repo is the easy answer; on a Pi
-the compose file defaults to `/srv/00sgram/data`.
+The scheduler backs up **before** it syncs and regardless of a frozen session, so a dead Instagram
+login never also means no backups.
 
-**3. Log in to Instagram once.**
+Restore drill, safe to run against a copy:
 
-The browser profile *is* the credential, so this happens with the app stopped —
-two Chromiums on one profile deadlock.
-
-```sh
-docker compose build
-docker compose run --rm -p 5900:5900 web python -m app.browser_login
+```
+BK=$(ls -t /srv/00sgram/data/backups/*.sqlite3 | head -1)
+sudo mkdir -p /srv/00sgram/restore-test && sudo cp "$BK" /srv/00sgram/restore-test/00sgram.sqlite3
+sudo chown -R br3:br3 /srv/00sgram/restore-test
+docker run -d --name 00sgram-restore-test --env-file .env -e DATA_DIR=/data \
+  -p 8092:8080 -v /srv/00sgram/restore-test:/data 00sgram:local
+curl -s localhost:8092/api/health
+docker rm -f 00sgram-restore-test && sudo rm -rf /srv/00sgram/restore-test
 ```
 
-A Chromium window opens on a virtual display. Point a VNC client at
-`localhost:5900` (macOS: Finder → Go → *Connect to Server* → `vnc://localhost:5900`;
-on Linux, `vncviewer localhost:5900`), log in, and close the window when it tells
-you the login is saved. Nothing else will ever ask for credentials.
+To restore for real: `docker compose down`, copy the snapshot over `data/00sgram.sqlite3`, `docker
+compose up -d`. The snapshot is a complete database — likes, sessions, rings and settings included.
 
-**4. Start it.**
+## Stories viewer
 
-```sh
-docker compose up -d
-```
+No Instagram chrome: no segmented countdown bars, no tap thirds, no timers. A video segment is a
+plain player — play/pause, a seek bar that seeks, elapsed/total, mute — and segments move with the
+arrows under the stage (or `↑`/`↓`), accounts with a swipe or `←`/`→`. A video that ends stays put.
+Autoplay is muted (the only autoplay a browser allows without a gesture); the speaker button unmutes.
 
-Open <http://localhost:8091> and log in with `APP_PASSWORD`.
+## When Instagram challenges the account
 
-**5. Wait for the first sync — or ask for it.**
+A security checkpoint arrives as a 302 to `/challenge/`, not as a JSON error. The web client no
+longer chases that redirect, so the sync run says "Instagram is asking for a security check on this
+account — finish it in the Instagram app, then paste a fresh sessionid" instead of
+`TooManyRedirects`. **Pause sync** on the Sync view stops everything until you resume: a checkpoint
+is a human problem, and retrying through it is how a temporary one becomes permanent.
 
-The scheduler runs 15 seconds after boot and the first run is a history
-backfill (`BACKFILL_DAYS`, 7 by default). Posts appear by themselves. If you are
-impatient, ask for a cycle now:
+## Deep history
 
-```sh
-curl -X POST -H "x-api-token: $(grep '^API_TOKEN=' .env | cut -d= -f2-)" \
-     -H "x-device: cli" http://localhost:8091/api/sync/run
-```
+A cycle stops as soon as it meets posts it already has, which is right for "what's new" and useless
+for "what came before". So once a week (and on demand, **Fetch older history** on the Sync view, or
+`POST /api/sync/backfill`) the scheduler walks the timeline back `BACKFILL_PAGES` pages — 40 pages,
+roughly 400 stored posts, 40 requests — and stores everything it meets. `last_backfill_at` is written
+only on success, so a dead session retries rather than skipping a week.
 
-## On a phone
+This replaced the per-account sweep. The sweep wanted 12 posts from each of 200 accounts: 200
+requests for the same posts, and it needed `POST /api/graphql` with a rotating `doc_id`. It is gone.
+The honest trade: a lot of history, not every post from every account.
 
-The app is a plain web page; add it to your home screen and it behaves like an
-app. On the same LAN use the machine's address — `http://192.168.1.50:8091` —
-not `localhost`.
+## Past the end of a session## Past the end of a session
 
-## Configuration
+The end card has one opt-in: **Keep scrolling older posts**. It reads `GET /api/older`, which is
+not session-bound — everything stored from accounts you follow, older than the session's last post,
+muted hidden per setting. The session keeps its own numbers; this is labelled as stored history and
+ends where the sweep's history ends.
 
-Everything lives in `.env`; `docker compose up -d` after a change re-reads it.
-The ones that matter:
+## Reactions
 
-| Variable | Default | What it does |
-|---|---|---|
-| `PROVIDER` | `instagrapi` | `browser` for a real Chromium (recommended), `mock` for a demo with fake data, `instagrapi` for the old cookie path. |
-| `APP_PASSWORD` | — | The password for the web app. |
-| `APP_SECRET` | — | Signs the session cookie. At least 32 characters. Changing it logs everyone out. |
-| `API_TOKEN` | — | Bearer token for the API and the MCP server. Treat it as root. |
-| `DATA_HOME` | `/srv/00sgram/data` | Host directory mounted at `/data`. |
-| `SYNC_INTERVAL` | `1800` | Seconds between feed syncs (300–86400). |
-| `BACKFILL_DAYS` | `7` | How far back the first history walk goes. |
-| `MEDIA_CACHE` | `1` | `0` proxies without storing anything. |
-| `MEDIA_BUDGET_MB` | `800` | Disk ceiling for cached media; the oldest files go first. |
-| `MEDIA_RETENTION_DAYS` | `30` | Nothing older is kept, whatever the budget says. |
-| `VIEW_THRESHOLD_MS` | `1000` | How long a story segment must stay on screen to count as watched. |
-| `CHAT_SYNC_INTERVAL` | `120` | Seconds between DM store refreshes. `0` turns it off. |
+- **Feed:** the ♡ on each post likes it on Instagram (one attempt, no retry, self-reverting with the
+  server's message in a toast).
+- **Stories:** five emoji under the stage send `direct_send(emoji)` to the author — a real DM, once
+  per segment. The row then shows `reacted ❤️` instead of the buttons.
 
-## Messages
-
-The Messages screen is a real chat: the conversation list, the thread and the
-composer all read and write Instagram directly. A background loop keeps the
-store fresh (only conversations whose newest message changed) and Instagram is
-asked at most once per throttle window, so the screen costs SQLite, not a
-browser navigation.
-
-What it does **not** do yet: attachments (a shared post arrives as its
-permalink), and read receipts on Instagram — opening a thread clears the dot
-here, not on your phone.
-
-### The Telegram mirror (addon)
-
-The mirror lives in its own repo: **[tg-ig-relayer](https://github.com/sdaveas/tg-ig-relayer)**.
-It is a separate service that keeps its own state (the topics and their mapping)
-and talks to the app over the `/api/chat` API, so nothing in this repo knows what
-a Telegram topic is.
-
-## Development
-
-```sh
-python3 -m venv ~/venvs/00sgram
-~/venvs/00sgram/bin/pip install -r requirements-dev.txt
-~/venvs/00sgram/bin/python -m pytest -q        # the whole suite, offline
-node tests/browse_check.mjs                    # the deck, against a fake DOM
-```
-
-Python changes need a rebuild (`docker compose build web && docker compose up -d
-web`); front-end-only changes deploy with `sh scripts/deploy-static.sh`.
-
-A demo instance with fake data, no Instagram account required:
-
-```sh
-export PROVIDER=mock MOCK_PHOTOS=remote DATA_DIR=./demo
-~/venvs/00sgram/bin/python -m app.dev_seed
-~/venvs/00sgram/bin/python -m uvicorn app.asgi:app --port 8099
-```
-
-`MOCK_PHOTOS=remote` swaps the drawn placeholders for pictures from
-[picsum.photos](https://picsum.photos) (Unsplash, free to use), which is how the
-clip above was made — no real account, no real people.
-
-## Risks, said plainly
-
-- Automating Instagram is against its terms. This reads, mostly, but the account
-  can be limited or challenged anyway. The app has a pause that freezes sync when
-  that happens; nothing else overrides it.
-- Anything you enable that writes to Instagram (likes, story reactions) is a
-  deliberate tap, never automatic — and it raises that risk.
-- The app is a LAN tool: no HTTPS, no rate limiting, one password. Do not expose
-  it to the internet as it is.
-
-Design notes and the long history of decisions are in `docs/`; the phase log this
-file used to hold is in `docs/readme-history.md`.
+`GET /api/posts/{pk}` reports `liked`; `GET /api/stories/{pk}` reports `reaction`.

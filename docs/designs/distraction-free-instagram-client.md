@@ -296,15 +296,6 @@ Other measured facts the design depends on:
 - `user_stories(pk)` returns segments **and registers a view**. Verified with a control: the
   fetched account vanished from the tray while an untouched one stayed unseen. The lazy-fetch
   design and Alternatives #10 stand.
-- **The segment source had to move, twice.** `/api/v1/feed/user/<pk>/reel_media/` died first, then
-  `/api/v1/feed/reels_media/?reel_ids=<pk>` began answering **500** to web sessions. The GraphQL
-  replacement (`PolarisStoriesV3ReelPage`) carries a `doc_id` that rotates with Instagram's builds.
-  What works and cannot rot: `GET /stories/<username>/` ships its own data in a
-  `script[type="application/json"]` Relay preloader whose `xdt_api__v1__feed__reels_media` node
-  holds every segment, `video_versions` included. The provider reads that blob, so it consumes the
-  same bytes the page renders. Two constraints: the route resolves **usernames, never pks**
-  (`/stories/<pk>/` is "page isn't available"), so the provider looks the username up in `accounts`;
-  and a fetch costs one navigation, so it stays on executor B and stays lazy.
 - The tray carries `latest_reel_media`, `media_count`, `media_ids`, `seen`, `expiring_at` and
   `user.pk` **on every entry**, so tier-1 segment counts are exact and need no fetching. It is
   paginated: 25 entries shown plus 35 pending reel ids, so one tray refresh is 2+ requests.
@@ -336,16 +327,15 @@ only the `device_settings` / `uuids` sub-dict into `meta['device']` — **never 
 `sessionid`** — and re-inject it before building the client, so a restore does not look like a
 new device. `client.delay_range = [1.5, 3.5]` for every instagrapi request.
 
-### Read-only, with three explicit exceptions
+### Read-only, with two explicit exceptions
 
-No comments, uploads, or `story_seen()` calls. Three writes exist because the owner asked for them,
-and each is a deliberate tap, never automatic:
+No comments, follows, unfollows, uploads, or `story_seen()` calls. Two writes exist because the
+owner asked for them, and each is a deliberate tap, never automatic:
 
 | Action | How | Effect visible on Instagram |
 |---|---|---|
 | like / unlike a post | click the post's own heart | yes, a like |
 | react to a story segment | `direct_v2/threads/broadcast/text/` | yes, **a DM to the author** |
-| unfollow an account | click the profile header, confirm the dialog | yes, the follow is gone |
 
 The like is a **click, not an API call**, and that is a measured decision. `/api/v1/media/<pk>/like/`
 and the newer `/api/v1/web/likes/<pk>/like/` both answer a login redirect even with a live session:
@@ -363,17 +353,6 @@ Each write is a single attempt, no retry, because a like that may already have l
 sent twice. The UI is optimistic and self-reverting, with the server's
 sentence in a toast. Story reactions are stored in `stories.reaction` and refused a second time —
 one reaction per segment, one DM per person.
-
-Unfollow is a click for the same reason: the web route is gone, and the confirmation dialog is
-part of the flow (`Following` → dialog → `Follow`). It is verified by the header's own label and
-mirrored into `accounts.is_following`, which is the column the accounts list filters on — so the
-account leaves the list because of the write, not because of a guess. Its single attempt rule is
-stricter than the like's: a follow change that may have landed is never repeated.
-
-A story's stickers — mentioned profiles, the song, outbound links, hashtags, places — are read from
-the same prefetched payload and stored as `stories.links` (a JSON list of `{kind, label, url,
-detail}`). The viewer shows them in a grouped sheet per segment; they are display-only, because
-following a sticker is the kind of write this client does not do behind a tap.
 
 `user_stories()` still registers a view when an account is opened; that stays, and it is the main
 thing keeping the request profile survivable. Adding writes raises the account-risk profile and the

@@ -32,6 +32,10 @@ from .provider import ProviderError, SessionExpired
 STOP_AFTER = 3            # consecutive already-stored posts (design §Sync model)
 BACKOFF_CAP = 6 * 3600
 ORPHAN_AFTER = 600        # a run older than this with no finish was a crash
+# Seconds of no use before the browser is closed. The profile is the credential,
+# so this costs a launch (~1-3 s), never a login. Matches the interval between
+# syncs only loosely on purpose: chat sync keeps it warm while it is busy.
+IDLE_CLOSE = 300
 BACKFILL_EVERY = 7 * 86400   # one deep pass a week, ~40 requests
 # The per-account sweep is gone on purpose: it needed one request per followed
 # account (200+) for the same posts the timeline hands out at ~10 a request.
@@ -45,6 +49,7 @@ class Syncer:
         self.conn = conn
         self._provider = provider
         self._connected = False
+        self._last_use = 0.0
         self._lock = threading.Lock()
         self._executor = executor or ThreadPoolExecutor(1, thread_name_prefix="sync")
 
@@ -56,6 +61,7 @@ class Syncer:
             from .provider import get_provider
 
             self._provider = get_provider(self.config, self.conn)
+            self._last_use = time.time()
         return self._provider
 
     def _connect(self) -> None:
@@ -110,7 +116,33 @@ class Syncer:
         takes the lock without blocking.
         """
         with self._lock:
-            yield self.provider
+            try:
+                yield self.provider
+            finally:
+                self._last_use = time.time()
+
+    def idle_close(self, idle: int = IDLE_CLOSE) -> bool:
+        """Close the browser after `idle` seconds of nobody using it.
+
+        A launched-but-idle Chromium is ~1 GB and a third of a core on this host
+        — and it renders nothing anyone can see. Closing costs a launch, not a
+        login: the profile holds the session. Returns True if one was closed.
+        """
+        if self._provider is None or time.time() - self._last_use < idle:
+            return False
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            provider, self._provider = self._provider, None
+            self._connected = False
+        finally:
+            self._lock.release()
+        for name in ("close", "shutdown"):      # shutdown only exists on ThreadProxy
+            try:
+                getattr(provider, name)()
+            except Exception:                   # noqa: BLE001 - closing must never raise
+                pass
+        return True
 
     # --------------------------------------------------------------- control
 
@@ -123,6 +155,7 @@ class Syncer:
             store.close_orphaned_runs(self.conn, older_than=ORPHAN_AFTER)
             return self.backfill() if kind == "backfill" else self.cycle(kind)
         finally:
+            self._last_use = time.time()
             self._lock.release()
 
     def submit(self, kind: str = "manual") -> dict:
@@ -144,6 +177,7 @@ class Syncer:
             else:
                 self.cycle(kind, run_id=run_id)
         finally:
+            self._last_use = time.time()
             self._lock.release()
 
     # ----------------------------------------------------------------- cycle
@@ -449,6 +483,23 @@ def _daily_backup(config, conn: sqlite3.Connection) -> None:
         with store.write(conn):
             conn.execute("INSERT INTO backups (created_at, path, bytes, ok)"
                          " VALUES (?,?,0,0)", (now, f"failed: {type(exc).__name__}"))
+
+
+def start_idle_watchdog(syncer: Syncer, stop: threading.Event,
+                        tick: int = 60) -> threading.Thread:
+    """Close the browser once the loops have been quiet for `IDLE_CLOSE`.
+
+    Its own loop, because every other loop sleeps for minutes-to-an-hour and a
+    browser left up by a single unsatisfied like should not wait for the next
+    sync to be reaped.
+    """
+    def loop() -> None:
+        while not stop.wait(tick):
+            syncer.idle_close()
+
+    thread = threading.Thread(target=loop, name="browser-idle", daemon=True)
+    thread.start()
+    return thread
 
 
 def start_scheduler(config, conn: sqlite3.Connection, syncer: Syncer) -> tuple:

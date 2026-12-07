@@ -38,6 +38,11 @@ from .provider import ProviderError, SessionExpired
 
 PAGE_LIMIT = 50
 WA = "https://web.whatsapp.com"
+# Where the tab sits when nothing is being read. Same origin, so the page's own
+# `fetch` (and its cookies) still work, but no SPA: no video decode, no React
+# timers, no ~30% of a core for as long as the container is up.
+PARK_URL = f"{WEB}/robots.txt"
+_HEAVY = ("media",)          # video/audio; layout and pixels stay real
 CHALLENGE_MSG = ("Instagram is showing a security check in the browser — open it and finish "
                  "the check, then resume sync")
 NOT_LOGGED_IN = ("the browser profile is not logged in to Instagram — log in once in that "
@@ -173,6 +178,31 @@ _FEED_PREFETCH = """() => {
   return [];
 }"""
 
+# Instagram's web GraphQL: the same mutation the story's own heart fires. It
+# needs the page's `lsd` token as well as the csrftoken, and it answers with a
+# `for (;;);` prefix that is not JSON.
+_GRAPHQL = """async ([doc, friendly, variables]) => {
+  const csrf = (document.cookie.split('; ').find(c => c.startsWith('csrftoken=')) || '').split('=')[1];
+  let lsd = '';
+  try { lsd = window.require('LSD').token || ''; } catch {}
+  if (!lsd) {
+    const m = document.documentElement.innerHTML.match(/"lsd":"([^"]+)"/);
+    if (m) lsd = m[1];
+  }
+  const body = new URLSearchParams({
+    doc_id: doc, variables: JSON.stringify(variables), lsd: lsd,
+    fb_api_caller_class: 'RelayModern', fb_api_req_friendly_name: friendly,
+    server_timestamps: 'true', __a: '1'});
+  const headers = {'content-type': 'application/x-www-form-urlencoded',
+    'x-ig-app-id': '936619743392459', 'x-fb-friendly-name': friendly,
+    'x-requested-with': 'XMLHttpRequest'};
+  if (csrf) headers['x-csrftoken'] = decodeURIComponent(csrf);
+  const r = await fetch('https://www.instagram.com/graphql/query/', {
+    method: 'POST', credentials: 'include', headers, body: body.toString()});
+  const text = await r.text();
+  return [r.status, text.replace(/^for \\(;;\\);/, '')];
+}"""
+
 _FETCH = """async ([url, method, body]) => {
   const csrf = (document.cookie.split('; ').find(c => c.startsWith('csrftoken=')) || '').split('=')[1];
   const headers = {'x-ig-app-id': '936619743392459', 'x-requested-with': 'XMLHttpRequest'};
@@ -269,6 +299,18 @@ _POST_PREFETCH = """() => {
 _LOCK_FILES = ("SingletonLock", "SingletonCookie", "SingletonSocket")
 
 
+def _media_off(route) -> None:
+    """Never decode a video. Nothing here reads pixels, and a feed page left
+    open with an autoplaying video is the container's whole idle CPU budget."""
+    try:
+        if route.request.resource_type in _HEAVY:
+            route.abort()
+        else:
+            route.continue_()
+    except Exception:                       # noqa: BLE001 - a route that raced a close
+        pass
+
+
 def clear_stale_lock(profile: str) -> list[str]:
     removed = []
     for name in _LOCK_FILES:
@@ -341,6 +383,11 @@ class ThreadProxy:
                 box["error"] = exc
             finally:
                 done.set()
+
+    def shutdown(self) -> None:
+        """Stop the owning thread. Only after `close()`: a job queued behind
+        this sentinel would wait forever."""
+        self._jobs.put(None)
 
     def __getattr__(self, name: str):
         def call(*args, **kwargs):
@@ -449,7 +496,7 @@ class BrowserProvider:
             return
         self._attach()
         self._page = self._find("instagram.com")
-        self._page.goto(f"{WEB}/", wait_until="domcontentloaded", timeout=60000)
+        self._park()                      # also proves the profile still has cookies
         if not self._cookie("ds_user_id"):
             raise SessionExpired(NOT_LOGGED_IN)
 
@@ -482,13 +529,36 @@ class BrowserProvider:
                 profile,
                 headless=headless,
                 executable_path=os.environ.get("CHROMIUM_PATH") or None,
-                args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
+                args=["--no-sandbox", "--disable-blink-features=AutomationControlled",
+                      # Sound is never wanted and autoplay is the one thing that
+                      # would decode video with nobody looking.
+                      "--mute-audio",
+                      "--autoplay-policy=user-gesture-required"],
                 # Playwright adds --enable-automation by default, which sets
                 # navigator.webdriver. The whole point of this provider is that
                 # there is nothing to tell apart from a person browsing.
                 ignore_default_args=["--enable-automation"],
                 viewport={"width": 1280, "height": 900},
                 locale="en-GB", timezone_id="Europe/Athens")
+            # Only ours: a CDP-attached browser is somebody's real window.
+            self._ctx.route("**/*", _media_off)
+
+    def _park(self) -> None:
+        """Leave the tab on a static same-origin page. `connect()` and every
+        `fetch` keep working from here; nothing renders."""
+        page = self._page
+        if page is None:
+            return
+        try:
+            current = page.url or ""
+        except Exception:                   # noqa: BLE001 - a tab that already went away
+            current = ""
+        if current.rstrip("/") == PARK_URL.rstrip("/"):
+            return
+        try:
+            page.goto(PARK_URL, wait_until="domcontentloaded", timeout=15000)
+        except Exception:                   # noqa: BLE001 - a park that fails is not an error
+            pass
 
     def _find(self, needle: str):
         """An existing tab on that origin, or a new one. Never `pages[0]`: with two
@@ -636,6 +706,7 @@ class BrowserProvider:
                 self._page.wait_for_timeout(3000)
         finally:
             self._page.remove_listener("request", note)
+            self._park()
         return bodies[-1] if bodies else ""
 
     def _capture_reaction(self, path: str, settle: int) -> str:
@@ -696,11 +767,17 @@ class BrowserProvider:
     def inbox_raw(self) -> list[dict]:
         """The list's own lines, uncleaned. Diagnosis only."""
         self._open("/direct/inbox/")
-        return list(self._page.evaluate(direct.INBOX_JS))
+        try:
+            return list(self._page.evaluate(direct.INBOX_JS))
+        finally:
+            self._park()
 
     def inbox(self) -> list[dict]:
         self._open("/direct/inbox/")
-        return direct.clean_inbox(self._page.evaluate(direct.INBOX_JS))
+        try:
+            return direct.clean_inbox(self._page.evaluate(direct.INBOX_JS))
+        finally:
+            self._park()
 
     def thread(self, name: str) -> dict:
         self._open("/direct/inbox/")
@@ -728,12 +805,15 @@ class BrowserProvider:
         """
         self._open("/direct/inbox/")
         seen: dict[str, dict] = {}
-        for _ in range(rounds):
-            for row in direct.clean_inbox(self._page.evaluate(direct.INBOX_JS)):
-                seen.setdefault(row["name"], row)
-            if not self._page.evaluate(direct.SCROLL_JS, 800):
-                break
-            self._page.wait_for_timeout(600)
+        try:
+            for _ in range(rounds):
+                for row in direct.clean_inbox(self._page.evaluate(direct.INBOX_JS)):
+                    seen.setdefault(row["name"], row)
+                if not self._page.evaluate(direct.SCROLL_JS, 800):
+                    break
+                self._page.wait_for_timeout(600)
+        finally:
+            self._park()
         return list(seen.values())
 
     def fetch_probe(self, url: str) -> dict:
@@ -754,7 +834,10 @@ class BrowserProvider:
     def history(self, name: str) -> list[dict]:
         """`[{text, mine}]` — the transcript, with authors, for a backfill."""
         self.thread(name)
-        return direct.clean_rows(self._page.evaluate(direct.THREAD_ROWS_JS))
+        try:
+            return direct.clean_rows(self._page.evaluate(direct.THREAD_ROWS_JS))
+        finally:
+            self._park()
 
     def send_dm(self, name: str, text: str) -> bool:
         """Write into a conversation as the account.
@@ -765,18 +848,21 @@ class BrowserProvider:
         which the caller treats as not sent.
         """
         self.thread(name)                  # navigates, opens, and proves the name
-        box = self._page.locator('div[role="textbox"][contenteditable="true"]').last
-        if box.count() == 0:
-            box = self._page.locator("textarea").last
-        if box.count() == 0:
-            raise ProviderError("no message box on the thread page")
-        box.click()
-        box.type(text, delay=25)
-        box.press("Enter")
-        self._page.wait_for_timeout(2500)
-        lines = direct.clean_thread(
-            self._page.evaluate(direct.THREAD_JS))["lines"]
-        return any(text[:40] in line for line in lines[-3:])
+        try:
+            box = self._page.locator('div[role="textbox"][contenteditable="true"]').last
+            if box.count() == 0:
+                box = self._page.locator("textarea").last
+            if box.count() == 0:
+                raise ProviderError("no message box on the thread page")
+            box.click()
+            box.type(text, delay=25)
+            box.press("Enter")
+            self._page.wait_for_timeout(2500)
+            lines = direct.clean_thread(
+                self._page.evaluate(direct.THREAD_JS))["lines"]
+            return any(text[:40] in line for line in lines[-3:])
+        finally:
+            self._park()
 
     def timeline_page(self, max_id: str | None) -> Page:
         """The newest posts, off the home page's own preload.
@@ -788,7 +874,10 @@ class BrowserProvider:
         if max_id:
             return Page(items=[], next_max_id=None, more_available=False)
         self._open("/")
-        media = self._page.evaluate(_FEED_PREFETCH) or []
+        try:
+            media = self._page.evaluate(_FEED_PREFETCH) or []
+        finally:
+            self._park()
         return parse_timeline({"feed_items": [{"media_or_ad": m} for m in media],
                                "more_available": False})
 
@@ -811,6 +900,8 @@ class BrowserProvider:
             raise
         except Exception as exc:                    # noqa: BLE001 - page or JSON broke
             raise ProviderError(f"could not read post {code}: {exc}") from None
+        finally:
+            self._park()
         if not isinstance(media, dict):
             return None
         return post_from_media(media)
@@ -848,7 +939,10 @@ class BrowserProvider:
                         wait_until="domcontentloaded", timeout=45000)
         if "challenge" in (self._page.url or ""):
             raise SessionExpired(CHALLENGE_MSG)
-        reels = self._page.evaluate(_STORY_PREFETCH) or []
+        try:
+            reels = self._page.evaluate(_STORY_PREFETCH) or []
+        finally:
+            self._park()
         out: list[StoryDTO] = []
         for reel in reels:
             for media in _dict(reel).get("items") or []:
@@ -878,39 +972,43 @@ class BrowserProvider:
         """
         self.connect()
         page = self._page
-        page.goto(f"{WEB}/{self._username(account_pk)}/",
-                  wait_until="domcontentloaded", timeout=60000)
-        if "challenge" in (page.url or ""):
-            raise SessionExpired(CHALLENGE_MSG)
+        try:
+            page.goto(f"{WEB}/{self._username(account_pk)}/",
+                      wait_until="domcontentloaded", timeout=60000)
+            if "challenge" in (page.url or ""):
+                raise SessionExpired(CHALLENGE_MSG)
 
-        point = None
-        deadline = time.time() + 20.0
-        while time.time() < deadline:
-            point = page.evaluate(_FOLLOW_BUTTON)
-            if point:
-                break
-            page.wait_for_timeout(500)
-        if not point:
-            raise ProviderError("could not find the Following button on that profile")
-        page.mouse.click(*point)
+            point = None
+            deadline = time.time() + 20.0
+            while time.time() < deadline:
+                point = page.evaluate(_FOLLOW_BUTTON)
+                if point:
+                    break
+                page.wait_for_timeout(500)
+            if not point:
+                raise ProviderError("could not find the Following button on that profile")
+            page.mouse.click(*point)
 
-        confirm = None
-        deadline = time.time() + 10.0
-        while time.time() < deadline:
-            confirm = page.evaluate(_UNFOLLOW_CONFIRM)
-            if confirm:
-                break
-            page.wait_for_timeout(250)
-        if not confirm:
-            raise ProviderError("the unfollow dialog never appeared")
-        page.mouse.click(*confirm)
+            confirm = None
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                confirm = page.evaluate(_UNFOLLOW_CONFIRM)
+                if confirm:
+                    break
+                page.wait_for_timeout(250)
+            if not confirm:
+                raise ProviderError("the unfollow dialog never appeared")
+            page.mouse.click(*confirm)
 
-        deadline = time.time() + self.like_timeout
-        while time.time() < deadline:
-            if page.evaluate(_FOLLOW_STATE) == "Follow":
-                return
-            page.wait_for_timeout(250)
-        raise ProviderError("the unfollow did not register — the profile still reads Following")
+            deadline = time.time() + self.like_timeout
+            while time.time() < deadline:
+                if page.evaluate(_FOLLOW_STATE) == "Follow":
+                    return
+                page.wait_for_timeout(250)
+            raise ProviderError(
+                "the unfollow did not register — the profile still reads Following")
+        finally:
+            self._park()
 
     def _username(self, account_pk: str) -> str:
         if self.conn is not None:
@@ -988,21 +1086,26 @@ class BrowserProvider:
         """
         url = self._post_url(pk)
         self.connect()
-        self._page.goto(url, wait_until="domcontentloaded", timeout=60000)
-        state = self._wait_for_heart()
-        if state is None:
-            raise ProviderError("no like button on the post page — is the post still there?")
-        if (state["label"] == "Unlike") == want:
-            return                                  # already in the wanted state
-        x, y = state["point"]
-        self._page.mouse.click(x, y)
-        deadline = time.time() + self.like_timeout
-        while time.time() < deadline:
-            time.sleep(0.5)
-            now = self._page.evaluate(_LIKE_STATE)
-            if now and (now["label"] == "Unlike") == want:
-                return
-        raise ProviderError("the like did not register — the page never changed state")
+        try:
+            self._page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            state = self._wait_for_heart()
+            if state is None:
+                raise ProviderError(
+                    "no like button on the post page — is the post still there?")
+            if (state["label"] == "Unlike") == want:
+                return                              # already in the wanted state
+            x, y = state["point"]
+            self._page.mouse.click(x, y)
+            deadline = time.time() + self.like_timeout
+            while time.time() < deadline:
+                time.sleep(0.5)
+                now = self._page.evaluate(_LIKE_STATE)
+                if now and (now["label"] == "Unlike") == want:
+                    return
+            raise ProviderError(
+                "the like did not register — the page never changed state")
+        finally:
+            self._park()
 
     def _wait_for_heart(self) -> dict | None:
         """The post page hydrates: the heart is not there at domcontentloaded."""
@@ -1025,15 +1128,38 @@ class BrowserProvider:
                 return f"{WEB}/p/{row['code']}/"
         raise ProviderError(f"no permalink stored for post {pk}")
 
+    # The story heart, not a DM. Both the old DM broadcast and the
+    # `story_interactions/send_story_like/` REST path now answer 404 on the web
+    # session; the web app itself calls this Relay mutation, so this does too.
+    STORY_LIKE_DOC = "27194476610243621"
+    STORY_LIKE_MUTATION = "usePolarisStoryLikesLikeMutation"
+
     def react_to_story(self, story_pk: str, emoji: str) -> None:
-        """A story reaction is a DM to the author, same as before. The browser
-        posts it same-origin, so it carries the real csrftoken and thread rules."""
+        """A silent heart, which is the one reaction the owner asked for."""
         author = self._story_author(story_pk)
-        self._write(
-            f"{WEB}/api/v1/direct_v2/threads/broadcast/text/",
-            {"recipient_users": json.dumps([[author]]), "text": emoji,
-             "client_context": uuid.uuid4().hex, "action_source": "post_impression_tracker"},
-            "story reaction")
+        self._graphql(self.STORY_LIKE_DOC, self.STORY_LIKE_MUTATION,
+                      {"input": {"media_id": f"{story_pk}_{author}"}},
+                      "story like")
+
+    def _graphql(self, doc: str, friendly: str, variables: dict, what: str) -> dict:
+        self.connect()
+        try:
+            status, text = self._page.evaluate(_GRAPHQL, [doc, friendly, variables])
+        except Exception as exc:            # noqa: BLE001 - a page that went away
+            raise ProviderError(f"{what} failed: {exc}") from None
+        if status in (401, 403):
+            raise SessionExpired(f"{what} failed: {NOT_LOGGED_IN} [{status}]")
+        if status >= 400:
+            raise ProviderError(f"{what} failed: Instagram returned {status}")
+        try:
+            body = json.loads(text)
+        except ValueError:
+            raise SessionExpired(f"{what} failed: {NOT_LOGGED_IN} [html]") from None
+        errors = body.get("errors") or []
+        if errors:
+            message = errors[0].get("message") or errors[0].get("summary") or "error"
+            raise ProviderError(f"{what} failed: {message}")
+        return body.get("data") or {}
 
     def _story_author(self, story_pk: str) -> str:
         if self.conn is None:

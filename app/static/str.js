@@ -24,6 +24,9 @@ export const STR = {
   storyLoading: "Φορτώνω την ιστορία…",
   storyCount: n => (n === 1 ? "1 ιστορία" : `${n} ιστορίες`),
   storyFailed: "Η ιστορία δεν φόρτωσε.",
+  // One heart, two states: the label is the action, `aria-pressed` the state.
+  like: "Μου αρέσει",
+  likeFailed: "Δεν πέρασε το like.",
   imgFailed: "Η εικόνα δεν κατέβηκε.",
   vidFailed: "Το βίντεο δεν άνοιξε.",
 

@@ -412,6 +412,31 @@ def post_resources(conn: sqlite3.Connection, post_pk: str) -> list[sqlite3.Row]:
         "SELECT * FROM media_resources WHERE post_pk=? ORDER BY idx", (post_pk,)))
 
 
+def set_liked(conn: sqlite3.Connection, pk: str, liked: bool) -> None:
+    """The mirror of the last write's outcome. The provider is the truth."""
+    with write(conn):
+        conn.execute("UPDATE posts SET liked=? WHERE pk=?", (1 if liked else 0, pk))
+
+
+def claim_story_reaction(conn: sqlite3.Connection, pk: str, emoji: str) -> bool:
+    """Claim the one DM a story gets. False means somebody already did.
+
+    Claimed before the write, not after: two taps on a slow card would
+    otherwise send the author two DMs, which cannot be taken back.
+    """
+    with write(conn):
+        cur = conn.execute(
+            "UPDATE stories SET reaction=? WHERE pk=? AND reaction IS NULL",
+            (emoji, pk))
+        return cur.rowcount > 0
+
+
+def release_story_reaction(conn: sqlite3.Connection, pk: str) -> None:
+    """The DM did not leave: hand the story its one attempt back."""
+    with write(conn):
+        conn.execute("UPDATE stories SET reaction=NULL WHERE pk=?", (pk,))
+
+
 def mark_seen(conn: sqlite3.Connection, pks: Sequence[str], session_id: int,
               now: int | None = None) -> int:
     """First read wins: seen_at is never overwritten."""
@@ -573,10 +598,19 @@ _PAGE_SQL = ("SELECT p.pk, p.account_pk, p.kind, p.caption, p.taken_at, p.code,"
 
 
 def feed_page(conn: sqlite3.Connection, session, limit: int = 20,
-              cursor: str | None = None, around_pk: str | None = None
+              cursor: str | None = None, around_pk: str | None = None,
+              unseen_only: bool = False
               ) -> tuple[list[sqlite3.Row], str | None]:
-    """Keyset page in `taken_at DESC, rowid DESC`. Returns (rows, next_cursor)."""
+    """Keyset page in `taken_at DESC, rowid DESC`. Returns (rows, next_cursor).
+
+    `unseen_only` drops posts that were read inside this very session. A session
+    keeps them on purpose (the bulletin counts them), but the deck walks the
+    unread run, and a client walking a page of eight read posts at a time had
+    to burn ten requests to find out it had reached the end.
+    """
     where, params = _membership(session)
+    if unseen_only:
+        where += " AND p.seen_at IS NULL"
     where_sql = f" WHERE {where}"
     args = list(params)
     offset = 0

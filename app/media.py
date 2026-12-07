@@ -21,6 +21,7 @@ from email.utils import formatdate
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import httpx
 from fastapi.responses import Response, StreamingResponse
 
 from . import store
@@ -160,13 +161,18 @@ class MediaStore:
 
     @property
     def provider(self):
-        """Lazy: PROJECT=instagrapi must not import the provider to answer a
-        404, and a rejected host never gets here at all."""
+        """Only the mock provider has bytes of its own; CDN URLs are plain HTTP.
+
+        ponytail: this used to build the configured provider here, which for
+        `PROVIDER=browser` launched a second Chromium — on the same profile as
+        the syncer's — just to stream bytes with httpx. One browser is the
+        budget, and two of them on one profile is a corrupt-cookie waiting to
+        be restored by hand.
+        """
         if self._provider is None:
             from .provider import get_provider
 
             self._provider = get_provider(self.config, self.conn)
-            self._provider.connect()
         return self._provider
 
     @provider.setter
@@ -338,13 +344,25 @@ class MediaStore:
     # --------------------------------------------------------------- upstream
 
     def _fetch(self, url: str) -> bytes | None:
-        """ponytail: broad catch on purpose — provider error, missing module and
-        a dead session all mean the same thing to an `<img>`: 404."""
+        """The CDN needs no session and no browser: plain HTTP, like every
+        provider's own `media_stream` once it has the URL.
+
+        ponytail: broad catch on purpose — an upstream error, a dead URL and a
+        missing mock all mean the same thing to an `<img>`: 404.
+        """
+        if self.config.provider == "mock":
+            try:
+                return b"".join(self.provider.media_stream(url, None)) or None
+            except Exception:
+                return None
         try:
-            data = b"".join(self.provider.media_stream(url, None))
+            with httpx.Client(follow_redirects=True, timeout=30.0) as http:
+                with http.stream("GET", url) as resp:
+                    if resp.status_code >= 400:
+                        return None
+                    return b"".join(resp.iter_bytes()) or None
         except Exception:
             return None
-        return data or None
 
 
 def _head(path: Path) -> bytes:

@@ -17,7 +17,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 ENV CHROMIUM_PATH=/usr/bin/chromium \
     PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      chromium xvfb xauth x11vnc xclip fonts-dejavu-core ffmpeg && \
+      chromium xvfb xauth x11vnc xclip fonts-dejavu-core && \
     rm -rf /var/lib/apt/lists/*
 
 COPY app ./app

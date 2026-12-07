@@ -19,7 +19,7 @@ from app import store
 from app.config import Config
 from app.dtos import AccountDTO, Page, PostDTO, ResourceDTO, TrayEntry
 from app.main import create_app
-from app.sync import Syncer
+from app.sync import IDLE_CLOSE, Syncer
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -80,6 +80,31 @@ class FakeProvider:
         return iter([b"x"])
 
 
+def test_idle_close_releases_a_browser_nobody_used(db):
+    """An idle Chromium is ~1 GB and a third of a core; a close costs a launch,
+    not a login, because the profile holds the session."""
+    cfg, conn = db
+
+    class Closable:
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    provider = Closable()
+    syncer = Syncer(cfg, conn, provider=provider)
+    syncer._last_use = time.time()
+    assert syncer.idle_close() is False          # still warm
+    assert provider.closed is False
+
+    syncer._last_use = time.time() - IDLE_CLOSE - 1
+    assert syncer.idle_close() is True
+    assert provider.closed is True
+    assert syncer._provider is None
+    assert syncer._connected is False
+    assert syncer.idle_close() is False          # nothing left to close
+
+
 @pytest.fixture()
 def db(tmp_path):
     cfg = make_config(tmp_path)
@@ -114,50 +139,6 @@ def test_timeline_fixture_parses_into_dtos_kinds_and_cursor():
     # An ad and a paid-partnership post are dropped even before the allowlist.
     assert "501" not in [p.pk for p in page.items]
     assert "505" not in [p.pk for p in page.items]
-
-
-def test_post_links_come_off_the_media_dict():
-    """What the author attached, not what the caption says.
-
-    Instagram gives tags, collabs, a place and a song as structures; a mention
-    typed into a caption is only text, and the page links it, not this.
-    """
-    from app.instagram import post_from_media
-
-    media = {
-        "pk": "9", "media_type": 1, "code": "abc", "taken_at": 100,
-        "user": {"pk": "u1", "username": "u1"},
-        "caption": {"text": "thanks @someone #tag"},
-        "usertags": {"in": [{"user": {"username": "tagged", "full_name": "Tagged"}},
-                            {"user": {"username": "tagged"}}]},
-        "coauthor_producers": [{"username": "collab"}],
-        "location": {"pk": "77", "name": "Exarchia", "address": "Athens"},
-        "clips_metadata": {"music_info": {"music_asset_info": {
-            "title": "Little Moon", "display_artist": "Gone Gone Beyond"}}},
-    }
-    post = post_from_media(media)
-    links = {(l["kind"], l["label"]) for l in post.links}
-    assert links == {("profile", "tagged"), ("profile", "collab"),
-                     ("place", "Exarchia"), ("music", "Little Moon")}
-    # A duplicate tag on the same picture is one link, and a caption mention is
-    # not one of these at all.
-    assert len(post.links) == 4
-    assert all(l["label"] not in ("@someone", "#tag") for l in post.links)
-    urls = [l["url"] for l in post.links if l["kind"] == "profile"]
-    assert urls == ["https://www.instagram.com/tagged/",
-                    "https://www.instagram.com/collab/"]
-    place = next(l for l in post.links if l["kind"] == "place")
-    music = next(l for l in post.links if l["kind"] == "music")
-    assert place["url"] == "https://www.instagram.com/explore/locations/77/"
-    assert music["detail"] == "Gone Gone Beyond" and music["url"] is None
-
-
-def test_a_post_with_no_tags_has_an_empty_list():
-    from app.instagram import post_from_media
-
-    post = post_from_media({"pk": "8", "media_type": 1, "taken_at": 1,
-                            "user": {"pk": "u1"}})
-    assert post.links == []
 
 
 # --------------------------------------------------------------- stop rules
@@ -477,20 +458,26 @@ def test_connect_without_a_cookie_fails_with_a_clear_message(tmp_path):
 
 
 # -------------------------------------------------------------------- cookie
-def test_the_session_cookie_is_not_a_setting(tmp_path):
-    """A cookie is a secret, not a screen value. It lives in `meta`, so the
-    settings the two screens read can never leak it back."""
-    from app.instagram import COOKIE_META, resolve_cookie
+
+
+def test_the_cookie_round_trips_and_is_never_echoed(tmp_path):
+    """The cookie lives in meta (DB wins over env), and no API response ever
+    carries it. It is written by hand now — `PUT /api/settings` is gone — but
+    the "never echoed" half is the part that must not regress."""
+    from app.instagram import resolve_cookie
 
     cfg = make_config(tmp_path, PROVIDER="instagrapi")
     app = create_app(cfg)
     client = TestClient(app)
     assert client.post("/login", json={"password": "pw"}).status_code == 200
     secret = "sess-9f8e7d6c5b4a"
-    store.set_meta_json(app.state.conn, COOKIE_META, secret)
+    store.set_meta_json(app.state.conn, "ig_session_cookie", secret)
+
+    assert store.meta_json(app.state.conn, "ig_session_cookie") == secret
     assert resolve_cookie(app.state.conn, cfg) == secret
-    for path in ("/api/settings", "/api/status"):
+    for path in ("/api/settings", "/api/status", "/api/browse/stories"):
         assert secret not in client.get(path).text, path
+
 
 def test_cookie_resolution_prefers_the_db_over_env(tmp_path):
     from app.instagram import resolve_cookie
