@@ -18,7 +18,7 @@ services:
       # Docker cannot share the port). 8092 is 00sgram's address on the LAN.
       - "8092:8080"
     volumes:
-      - /home/br3/00sgram/data:/data
+      - ./data:/data
     # One Chromium is the budget: ~600-900 MB with a page open. A cap turns a
     # runaway renderer into a restart instead of a starved host.
     mem_limit: 2g
@@ -31,5 +31,5 @@ services:
     environment:
       API_URL: http://web:8080
     volumes:
-      - /home/br3/00sgram/relay:/data
+      - ./relay:/data
     depends_on: [web]
